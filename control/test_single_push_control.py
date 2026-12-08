@@ -6,7 +6,7 @@ import tempfile
 import json
 from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
@@ -14,6 +14,7 @@ import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from control.single_push_control import SinglePushControl
 from strategy.planner import Block
+from vision import photo_vision
 from vision.robot_vision import detect_robot, exclude_robot_regions
 from vision.photo_vision import detect_midline, segment
 from control import vision_approach_test as runner
@@ -56,6 +57,47 @@ def calibration_feedback_check():
         runner.show_stopped_error('error-test',TimeoutError('connection timeout'))
     assert len(shown)==3,'Error window closed without waiting for operator'
     print('PASS: error window stays visible until Esc or explicit window close')
+
+
+def fixed_field_guide_check():
+    frame = np.full((800, 1000, 3), (200, 90, 20), dtype=np.uint8)
+    frame[400:] = (20, 220, 240)
+    corners = [[100, 100], [900, 100], [900, 700], [100, 700]]
+    revised = [[120, 100], [880, 100], [880, 700], [120, 700]]
+    camera = Mock()
+    camera.read.return_value = (True, frame)
+    previews = []
+    with tempfile.TemporaryDirectory() as folder, ExitStack() as stack:
+        path = Path(folder) / 'preset.json'
+        for obj, name, result in (
+            (photo_vision, 'FIELD_GUIDE_PATH', path),
+            (photo_vision, 'LatestCamera', lambda index: camera),
+            (runner, 'LatestCamera', lambda index: camera),
+            (cv2, 'imshow', lambda name, image: previews.append(image.copy())),
+            (cv2, 'getWindowProperty', lambda *args: 1),
+            (cv2, 'destroyAllWindows', lambda: None),
+        ):
+            stack.enter_context(patch.object(obj, name, result))
+        with (patch.object(photo_vision, 'select_corners', return_value=(photo_vision.rectify(frame, corners), corners)),
+              patch.object(photo_vision, 'inspect_photo', return_value=False),
+              patch.object(cv2, 'waitKey', return_value=13)):
+            photo_vision.inspect_camera(1, field_guide=True)
+        assert json.loads(path.read_text(encoding='utf-8'))['corners'] == corners
+        with (patch.object(runner, 'select_corners', side_effect=AssertionError('Opened manual picker')),
+              patch.object(cv2, 'waitKey', return_value=13)):
+            assert runner.calibration(1, field_guide=True)[1] == corners
+        assert np.any(np.all(previews[-1][86:90, 85:92] == [111, 196, 242], axis=-1))
+        with (patch.object(runner, 'select_corners', return_value=(photo_vision.rectify(frame, revised), revised)),
+              patch.object(cv2, 'waitKey', return_value=ord('r'))):
+            assert runner.calibration(1, field_guide=True)[1] == revised
+        guide = photo_vision.FieldGuide()
+        assert guide.for_frame(1, frame.shape[:2]) == revised
+        assert guide.for_frame(2, frame.shape[:2]) is None
+        assert guide.for_frame(1, (720, 1280)) is None
+        camera.read.return_value = (True, np.zeros_like(frame))
+        with patch.object(cv2, 'waitKey', side_effect=[13, 27]):
+            assert runner.calibration(1, field_guide=True) is None
+    print('PASS: preview saves fixed field, runtime draws and reuses it, R replaces it, size/camera mismatch and invalid field rejected')
 
 
 def robot(y=900,x=600,heading=-math.pi/2):
@@ -131,7 +173,7 @@ def runner_check(fault=None):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack, redirect_stdout(io.StringIO()):
         for obj,name,value in (
             (runner,'OUTPUT',Path(folder)),
-            (runner,'detect_robot',lambda image:detect_robot(image,TEST_CONFIG)),
+            (runner,'detect_robot',lambda image,**kwargs:detect_robot(image,TEST_CONFIG,**kwargs)),
             (runner.sys,'argv',['vision_approach_test.py','--single-push','--host','http://127.0.0.1']),
             (runner,'SinglePushControl',lambda *args: controller),
             (runner,'DirectionLink',lambda *args: Link()),
@@ -164,6 +206,7 @@ def runner_check(fault=None):
 
 
 def main():
+    fixed_field_guide_check()
     calibration_feedback_check()
     control=prepared()
     for t,y in [(3.1,880),(3.2,860),(3.3,850)]:

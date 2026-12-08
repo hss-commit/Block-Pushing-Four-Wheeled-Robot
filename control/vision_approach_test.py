@@ -14,25 +14,27 @@ import numpy as np
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from control.approach_control import ApproachControl, StationaryBlocks
 from control.vision_wifi_test import WifiLink, OUTPUT
+from control.windows_display import enable_system_dpi_awareness
 from strategy.planner import Block, Config
 from control.single_push_control import SinglePushControl
-from control.multi_push_control import MultiPushControl, MovingBlocks
+from control.multi_push_control import LIVE_EDGE_MARGIN_MM, STEP_LINK_MAX_AGE_S, MultiPushControl, MovingBlocks
 from control.straight_push_control import StraightPush, FrameBlocks
 from vision.photo_vision import (select_corners, rectify, detect_midline, segment,
-                                 classify_regions, annotated, sample_colour, write_png, ClickedBlock)
+                                 classify_regions, annotated, sample_colour, write_png, ClickedBlock,
+                                 FieldGuide, draw_field_guide, draw_field_guide_hint)
 from vision.latest_camera import LatestCamera
 from vision.robot_vision import detect_robot, draw_robot, exclude_robot_regions, retain_contact_target
 
 DRIVE_LEASE_MS = 350
 DRIVE_RENEW_S = .12
-LIVE_EDGE_MARGIN_MM = 60
 
 
 class DirectionLink(WifiLink):
     def connect(self):
-        super().connect()
-        if self.request('/status').get('step_ms') != 120:
+        status=super().connect()
+        if status.get('step_ms') != 120:
             raise ValueError('固件还不支持转向。请重新烧录更新后的视觉无线联动测试工程。')
+        return status
 
     def step(self,direction):
         if direction not in ('forward','left','right'):
@@ -47,10 +49,11 @@ class GentleLink(DirectionLink):
     # The reply may arrive after the independent 80ms motor step has ended.
     # This only extends acknowledgement waiting, never the motor action itself.
     request_timeout = .6
+    match_steps = False
 
     def connect(self):
-        super().connect()
-        status=self.request('/status')
+        status=super().connect()
+        self.reports_command_id=isinstance(status.get('last_command_id'),str)
         self.reverse_step=status.get('reverse_step') is True
         self.gentle_straight_speed=status.get('gentle_straight_speed')
         self.drive_hold_ms=status.get('drive_hold_ms',0)
@@ -71,7 +74,19 @@ class GentleLink(DirectionLink):
             if direction not in ('left','right') or turn_profile not in ('medium','fine'):
                 raise ValueError('Invalid turn profile')
             payload['turn_profile']=turn_profile
-        result=self.request('/step',payload)
+        # Older firmware can acknowledge late but cannot identify a lost reply.
+        timeout=.9 if self.match_steps and not self.reports_command_id else self.request_timeout
+        try:
+            result=self.request('/step',payload,timeout=timeout)
+        except OSError as error:
+            cause=error.__cause__ or error
+            if not (self.match_steps and self.reports_command_id and
+                    isinstance(getattr(cause,'reason',cause),TimeoutError)):
+                raise
+            status=self.request('/status')
+            if status.get('result')!='ready' or status.get('last_command_id')!=payload['id']:
+                raise
+            return {**status,'confirmed_via_status':True}
         if result.get('result')!='step_queued':
             raise ValueError('ESP32未接受低速动作：'+str(result))
         return result
@@ -142,27 +157,40 @@ class TurnFeedback:
         return True
 
 
-def calibration(index):
+def calibration(index, field_guide=False):
     capture=None
     name='Camera | N/P switch | Enter calibrate | Esc quit'
     calibration_error=None
+    guide=FieldGuide() if field_guide else None
     try:
         while True:
             if capture is None:
                 capture=LatestCamera(index)
             ok,frame=capture.read()
+            fixed=None
             if ok and frame is not None:
                 factor=min(1000/frame.shape[1],700/frame.shape[0],1)
-                preview=cv2.resize(frame,None,fx=factor,fy=factor)
+                preview=cv2.resize(frame,None,fx=factor,fy=factor,interpolation=cv2.INTER_AREA)
+                if guide:
+                    fixed=guide.for_frame(index,frame.shape[:2])
+                    if fixed is not None:
+                        draw_field_guide(preview,fixed,frame.shape[:2])
             else:
                 preview=np.zeros((400,800,3),np.uint8)
-            cv2.putText(preview,f'Camera {index} | N/P | Enter: corners | Esc: exit',(10,25),
-                        cv2.FONT_HERSHEY_SIMPLEX,.55,(0,230,255),1)
+            hint='N/P: switch | Esc: exit'
+            if fixed is not None:
+                draw_field_guide_hint(preview)
+            else:
+                hint='N/P: switch | Enter: select corners | Esc: exit'
+            cv2.putText(preview,f'Camera {index} | {hint}',(10,25),
+                        cv2.FONT_HERSHEY_SIMPLEX,.55,(0,230,255),1,cv2.LINE_AA)
             if calibration_error:
                 cv2.rectangle(preview,(0,35),(preview.shape[1],105),(25,25,25),-1)
                 cv2.putText(preview,'CALIBRATION FAILED: '+calibration_error,(10,55),
                             cv2.FONT_HERSHEY_SIMPLEX,.42,(0,100,255),1)
-                cv2.putText(preview,'Show all FOUR real field corners. Enter: select again.',(10,80),
+                retry=('Realign and press Enter, or press R to replace the guide.' if fixed is not None
+                       else 'Show all FOUR real field corners. Enter: select again.')
+                cv2.putText(preview,retry,(10,80),
                             cv2.FONT_HERSHEY_SIMPLEX,.45,(0,230,255),1)
             cv2.imshow(name,preview)
             key=cv2.waitKey(20)&255
@@ -171,17 +199,27 @@ def calibration(index):
             if key in (ord('n'),ord('p')):
                 index=max(0,index+(1 if key==ord('n') else -1))
                 capture.release();capture=None
-            if key in (10,13) and ok:
+                calibration_error=None
+            if (key in (10,13) or (guide and key in (ord('r'),ord('R')))) and ok and frame is not None:
                 cv2.destroyAllWindows()
-                selected=select_corners(frame)
+                reuse=fixed is not None and key in (10,13)
+                selected=(rectify(frame,fixed),fixed) if reuse else select_corners(frame)
                 if selected is None:
-                    return None
+                    if not guide:
+                        return None
+                    continue
                 image,corners=selected
                 field=detect_midline(image)
                 if not field.get('valid'):
                     calibration_error=field.get('reason','Blue/yellow field not recognised')
-                    print('场地标定未通过：',calibration_error,'。请完整拍到场地四个真实内角，按Enter重新选择。')
+                    action=('请对齐四个内角后按 Enter 重试，或按 R 重选四角。' if fixed is not None
+                            else '请完整拍到场地四个真实内角，按Enter重新选择。')
+                    print('场地标定未通过：',calibration_error,'。'+action)
                     continue
+                if guide and not reuse:
+                    guide.save(index,frame.shape[:2],corners)
+                if reuse:
+                    print('已应用固定对位框；蓝黄中线检查通过。')
                 nx,ny=field['yellow_normal']
                 # Canonical world: yellow bottom, +x right, +y up (no reflection).
                 turns=int(np.argmax([ny,-nx,-ny,nx]))
@@ -222,6 +260,7 @@ def show_stopped_error(name, error, allow_reconnect=False, image=None, *, allow_
 def main():
     parser=argparse.ArgumentParser(description='视觉接近测试；加 --single-push 可进行识别稳定后自动开始的单块直线推送。')
     parser.add_argument('--camera',type=int,default=0)
+    parser.add_argument('--field-guide',action='store_true',help='预览中显示固定场地四角对位框')
     parser.add_argument('--host',default='http://192.168.4.1')
     parser.add_argument('--bluetooth-port',help='已配对蓝牙设备的传出串口，例如 COM7')
     parser.add_argument('--dry-run',action='store_true',help='显示方向和路线，不发送网络指令')
@@ -230,12 +269,16 @@ def main():
     parser.add_argument('--multi-push',action='store_true',help='逐个将方块送入黄色区，退开核验后再选下一个；空格启动')
     parser.add_argument('--straight-push',action='store_true',help='Manually aligned push into yellow and return; Space starts')
     parser.add_argument('--midfield',action='store_true',help='Drive each push to the middle of the yellow half before reversing')
+    parser.add_argument('--cross-line',action='store_true',help='蓝区有块就推过中线，退开后继续选块')
     parser.add_argument('--one-delivery',action='store_true',help='Stop after one verified delivery in automatic push mode')
     parser.add_argument('--push-distance',type=float,default=100,help='单块模式目标位移，20～150mm，默认100mm')
     args=parser.parse_args()
     stepped_push=args.multi_push or args.straight_push
-    if (args.one_delivery or args.midfield) and not args.multi_push:
-        parser.error('--one-delivery and --midfield require --multi-push')
+    if (args.one_delivery or args.midfield or args.cross_line) and not args.multi_push:
+        parser.error('--one-delivery, --midfield and --cross-line require --multi-push')
+    if args.cross_line and (args.midfield or args.one_delivery):
+        parser.error('--cross-line cannot be combined with --midfield or --one-delivery')
+    args.midfield = args.midfield or args.cross_line  # Use the same guarded short-step transport.
     if (args.multi_push and args.straight_push) or (stepped_push and (args.single_push or args.bluetooth_port)):
         parser.error('Push modes are mutually exclusive; stepped push requires Wi-Fi')
     if args.camera<0:
@@ -245,7 +288,8 @@ def main():
         controller=StraightPush(config)
         tracker_type=FrameBlocks
     elif stepped_push:
-        controller=MultiPushControl(config,one_delivery=args.one_delivery,field_guided=True,midfield=args.midfield)
+        controller=MultiPushControl(config,one_delivery=args.one_delivery,field_guided=True,
+                                    midfield=args.midfield,cross_line=args.cross_line)
         tracker_type=MovingBlocks
     else:
         controller=SinglePushControl(config,args.push_distance) if args.single_push else ApproachControl(config)
@@ -254,6 +298,8 @@ def main():
     if args.bluetooth_port:
         from control.bluetooth_link import BluetoothLink
     link=None if args.dry_run else (BluetoothLink(args.bluetooth_port) if args.bluetooth_port else GentleLink(args.host) if stepped_push else DirectionLink(args.host))
+    if args.cross_line and link:
+        link.match_steps=True
     capture=None
     folder=OUTPUT/(('straight-push-' if args.straight_push else 'auto-one-delivery-' if args.one_delivery else 'multi-push-' if stepped_push else 'single-push-' if args.single_push else 'approach-')+datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
     folder.mkdir(parents=True)
@@ -298,7 +344,7 @@ def main():
         standard_step=(args.multi_push and
                        (controller.last_plan.get('normal_turn_step',False) if command in ('left','right') else
                         controller.last_plan.get('standard_step',False)))
-        if (args.midfield or drive_enabled()) and wire in ('forward','backward'):
+        if drive_enabled() and wire in ('forward','backward'):
             standard_step=False
         profiles=(getattr(link,'medium_turn_ms',0)==60 and getattr(link,'fine_turn_ms',0)==35)
         if args.multi_push and not wheels and wire in ('left','right'):
@@ -351,7 +397,8 @@ def main():
             controller.startup_pulse_used=True
         if stepped_push:
             # Judge the step from a frame acquired after its firmware time limit.
-            observe_after=(request_started if wheels else last_receipt+.02 if wire=='stop'
+            confirmed_idle=response.get('confirmed_via_status') and response.get('busy') is False
+            observe_after=(request_started if wheels else last_receipt+.02 if wire=='stop' or confirmed_idle
                            else last_receipt+step_duration+.02)
             if not wheels and wire in ('left','right') and robot.get('heading_valid'):
                 turn_feedback.sent(command,robot['heading_rad'],observe_after)
@@ -400,6 +447,8 @@ def main():
                     print('只放一块，靠近分界，摆正车头并清空前后通道。标定取色后等 READY，按一次空格执行直推、倒退、停车。')
                 elif args.one_delivery:
                     print('单块自动推送：四角标定，点击方块取色，按空格启动。自动接近、对准，推到对面半区中部，再退开核验。')
+                elif args.cross_line:
+                    print('比赛推块：四角标定，点击同色方块取色，按一次空格。推过蓝黄分界、退开，再找蓝区下一块。X停车。')
                 elif args.midfield:
                     print('多块完整推送：四角标定，点击同色方块取色，按一次空格。每块推到黄区中部后退开核验，再自动选下一块。X停车。')
                 elif stepped_push:
@@ -408,7 +457,8 @@ def main():
                     print('Enter 四角标定，点击方块取色。空格启动一次自动接近，X停止，R重新准备，S保存。')
                 print('结果：',folder)
                 if capture is None:
-                    selected=calibration(args.camera)
+                    selected=(calibration(args.camera,field_guide=True) if args.field_guide
+                              else calibration(args.camera))
                     if selected is None:
                         return
                     capture,corners,turns,frame_size=selected
@@ -417,6 +467,8 @@ def main():
                 last_reason=None
                 while True:
                     poll_interval=.22 if args.multi_push and controller.active else .15
+                    if args.cross_line and controller.active and link_healthy:
+                        poll_interval=STEP_LINK_MAX_AGE_S
                     if (stepped_push and link and not controller.finished and
                             time.monotonic()>=drive_until and
                             time.monotonic()-last_receipt>poll_interval and
@@ -450,24 +502,26 @@ def main():
                         send('stop')
                         raise ValueError('摄像头断开或分辨率改变，请重新启动并标定。')
                     processing_started=time.monotonic()
-                    image=np.rot90(rectify(frame,corners),turns).copy()
+                    image=np.ascontiguousarray(np.rot90(rectify(frame,corners),turns))
                     if pending is not None:
-                        if not stepped_push or controller.active or last_command!='stop':
-                            send('stop')
-                        sample=sample_colour(image,*pending)
-                        if args.one_delivery:
-                            clicked_block=ClickedBlock(pending)
-                        if args.multi_push:
-                            clicked_hsv=sample
-                            # Use one stable red band across the OpenCV hue wrap.
-                            if sample[0]<=12 or sample[0]>=160:
-                                # Cover purple-red shadows without extending
-                                # the upper red edge into the orange floor.
-                                sample=[176,*sample[1:]]
-                            record('colour_sample',point_px=pending,hsv=clicked_hsv,segmentation_hsv=sample)
+                        clicked_hsv=sample_colour(image,*pending)
+                        if args.cross_line and (clicked_hsv[1]<50 or clicked_hsv[2]<25):
+                            record('colour_sample_rejected',point_px=pending,hsv=clicked_hsv)
+                            print('取色太暗或没有颜色，请点方块中央。')
+                        else:
+                            if not stepped_push or controller.active or last_command!='stop':
+                                send('stop')
+                            sample=clicked_hsv
+                            if args.one_delivery:
+                                clicked_block=ClickedBlock(pending)
+                            if args.multi_push:
+                                # Keep reddish-orange clicks on the red band without widening it into the floor.
+                                if sample[0]<=(18 if args.cross_line else 12) or sample[0]>=160:
+                                    sample=[176,*sample[1:]]
+                                record('colour_sample',point_px=pending,hsv=clicked_hsv,segmentation_hsv=sample)
+                            controller.rearm();tracker=tracker_type()
+                            print('方块取色 HSV:',sample)
                         pending=None
-                        controller.rearm();tracker=tracker_type()
-                        print('方块取色 HSV:',sample)
                     robot=detect_robot(image,retry_low_contrast=args.multi_push)
                     robot_done=time.monotonic()
                     if (args.multi_push and robot.get('detected') and
@@ -486,7 +540,6 @@ def main():
                     field_done=time.monotonic()
                     regions=[]
                     obstacle_regions=[]
-                    mask=np.zeros(image.shape[:2],np.uint8)
                     blocks=()
                     recent_obstacles=()
                     association_hints={}
@@ -496,12 +549,13 @@ def main():
                     if sample is not None:
                         if args.multi_push:
                             hue_tolerance=16 if sample[0]==176 else 10
-                            mask,regions=segment(image,sample,h_tol=hue_tolerance,
-                                                 min_area=90,field=field,
-                                                 square_side_mm=2*config.block_half_mm,
-                                                 allow_blurred_square=True)
+                            _,regions=segment(image,sample,h_tol=hue_tolerance,
+                                              v_tol=105 if args.cross_line and sample[0]==176 else 90,
+                                              min_area=90,field=field,
+                                              square_side_mm=2*config.block_half_mm,
+                                              allow_blurred_square=True,include_mask=False)
                         else:
-                            mask,regions=segment(image,sample,h_tol=18,min_area=90,field=field)
+                            _,regions=segment(image,sample,h_tol=18,min_area=90,field=field,include_mask=False)
                         detected_regions=regions
                         outside_regions=exclude_robot_regions(detected_regions,robot)
                         regions=outside_regions
@@ -595,12 +649,20 @@ def main():
                                    not excessive_motion and not segment_done and now<drive_replan_at)
                     waiting_for_step_frame=(stepped_push and controller.active and link_healthy and
                                             drive_segment is None and acquired<observe_after)
-                    if edge_stop:
+                    if args.midfield and controller.finished:
+                        plan=controller.last_plan
+                    elif edge_stop:
                         plan=controller.stop('TOO CLOSE TO FIELD EDGE / LOCKED STOP')
                         send('stop')
+                    elif args.midfield and controller.match_expired(now):
+                        plan=controller.stop('MATCH TIME LIMIT / STOP')
+                        if last_command!='stop':
+                            send('stop')
                     elif stepped_push and not link_healthy:
                         reason='WAITING FOR CAR STATUS / AUTO RECHECK'
-                        if args.multi_push and controller.active:
+                        if args.midfield and controller.active:
+                            plan=controller._missing_vision(reason,now)
+                        elif args.multi_push and controller.active:
                             plan=controller._waiting(reason)
                         else:
                             plan=controller._invalid(reason)
@@ -644,7 +706,7 @@ def main():
                             start_requested=False
                             record('start_cancelled',reason=plan['reason'])
                             print('启动请求已取消，保持停车：',plan['reason'])
-                        elif plan.get('can_start') and controller.start():
+                        elif plan.get('can_start') and (controller.start(now) if args.midfield else controller.start()):
                             start_requested=False
                             record('start_accepted')
                             print('条件满足，开始推送。')
@@ -662,7 +724,11 @@ def main():
                         send('stop')
                     elif command=='stop':
                         if last_command!='stop':
-                            if (args.multi_push and not (args.one_delivery or args.midfield) and not driving and
+                            settled_transition=(args.cross_line and (plan.get('released_target_ids') or
+                                plan['reason'] in ('WAYPOINT REACHED','CROSS-LINE PUSH ROUTE SET',
+                                                   'BLOCK SEEN ACROSS LINE / REVERSE NEXT',
+                                                   'CROSS-LINE PUSH COMPLETE / REVERSE NEXT')))
+                            if ((settled_transition or args.multi_push and not (args.one_delivery or args.midfield)) and not driving and
                                     link_healthy and acquired>=observe_after):
                                 last_command='stop'
                                 turn_feedback.reset()
@@ -691,7 +757,8 @@ def main():
                         cv2.putText(result,'LAST SEEN',(x,max(105,y-5)),cv2.FONT_HERSHEY_SIMPLEX,
                                     .45,(0,165,255),1,cv2.LINE_AA)
                     draw_robot(result,robot,calibrated=True)
-                    if plan.get('goal_mm') and robot.get('detected'):
+                    if (plan.get('goal_mm') and robot.get('detected') and
+                            not (args.midfield and controller.finished)):
                         goal=np.array([plan['goal_mm'][0],1200-plan['goal_mm'][1]])*1199/1200
                         cv2.arrowedLine(result,tuple(np.rint(robot['center_px']).astype(int)),
                                         tuple(np.rint(goal).astype(int)),(255,255,0),3,tipLength=.1)
@@ -718,6 +785,7 @@ def main():
                     if last_reason!=plan['reason']:
                         if stepped_push:
                             record('plan',plan=plan,robot_reason=robot.get('reason'),
+                                   robot_center_px=robot.get('center_px'),
                                    obstacle_regions=obstacle_regions,
                                    recent_obstacles_mm=[(b.x,b.y) for b in recent_obstacles],
                                    field_reason=field.get('reason'),
@@ -730,8 +798,8 @@ def main():
                         else:
                             record('plan',plan=plan)
                         last_reason=plan['reason']
-                    cv2.imshow(name,cv2.resize(result,(700,700)))
-                    key=cv2.waitKey(15)&255
+                    cv2.imshow(name,cv2.resize(result,(700,700),interpolation=cv2.INTER_AREA))
+                    key=cv2.waitKey(1)&255
                     if key==27:
                         record('exit',reason='escape_key')
                         break
@@ -811,6 +879,7 @@ def main():
 
 
 if __name__=='__main__':
+    enable_system_dpi_awareness()
     try:
         if main() is False:
             raise SystemExit(1)

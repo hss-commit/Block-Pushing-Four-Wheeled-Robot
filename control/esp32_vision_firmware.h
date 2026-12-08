@@ -147,7 +147,8 @@ void motorTask(void *) {
 #else
 void reply(int code, const char *result) {
   server.sendHeader("Cache-Control", "no-store");
-  server.send(code, "application/json", String("{\"protocol\":\"") + kProtocol +
+  const String receipt = server.uri() == "/status" ? String("\"last_command_id\":\"") + lastToken + "\"," : String();
+  server.send(code, "application/json", String("{") + receipt + "\"protocol\":\"" + kProtocol +
               "\",\"result\":\"" + result + "\",\"busy\":" +
               (isBusy() ? "true" : "false") + ",\"pulse_ms\":250,\"step_ms\":120,\"reverse_step\":true,\"manual_hold_ms\":700,\"manual_ramp_v\":1,\"gentle_step_ms\":80,\"medium_turn_ms\":60,\"fine_turn_ms\":35,\"turn_speed\":0.05,\"drive_hold_ms\":" +
               String(kDriveHoldMs) + ",\"gentle_straight_speed\":" + String(kGentleStraightSpeed, 2) + "}");

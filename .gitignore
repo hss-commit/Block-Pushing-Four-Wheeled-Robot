@@ -2,3 +2,4 @@
 __pycache__/
 vision/results/
 control/launcher.local.json
+vision/field_guide.local.json

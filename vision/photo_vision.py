@@ -2,15 +2,18 @@
 
 import argparse
 import json
+import math
 import subprocess
 import sys
 from datetime import datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from control.windows_display import enable_system_dpi_awareness
 from strategy.scene_priority import rank_scene, priority_markdown
 from vision.latest_camera import LatestCamera
 from vision.robot_vision import detect_robot, draw_robot, exclude_robot_regions
@@ -19,6 +22,7 @@ FIELD_MM = 1200
 SIZE = 1200
 PREVIEW = 700
 OUTPUT = Path(__file__).resolve().parent / "results"
+FIELD_GUIDE_PATH = Path(__file__).with_name("field_guide.local.json")
 
 
 def choose_photo():
@@ -56,20 +60,94 @@ def write_png(path, image):
     encoded.tofile(path)
 
 
-def rectify(image, corners):
+def field_points(corners, frame_size):
     points = np.asarray(corners, dtype=np.float32)
     if points.shape != (4, 2) or not np.isfinite(points).all():
         raise ValueError("请选择四个有效的场地内角。")
-    height, width = image.shape[:2]
+    height, width = frame_size
     if (points < 0).any() or (points[:, 0] >= width).any() or (points[:, 1] >= height).any():
         raise ValueError("四角必须位于照片内。")
     # In image coordinates, TL -> TR -> BR -> BL has positive signed area.
     if (not cv2.isContourConvex(points) or
             cv2.contourArea(points, oriented=True) < width * height * 0.01):
         raise ValueError("四角顺序或面积不正确，请按左上、右上、右下、左下重选。")
+    return points
+
+
+def rectify(image, corners):
+    points = field_points(corners, image.shape[:2])
     target = np.float32([[0, 0], [SIZE - 1, 0], [SIZE - 1, SIZE - 1], [0, SIZE - 1]])
     matrix = cv2.getPerspectiveTransform(points, target)
     return cv2.warpPerspective(image, matrix, (SIZE, SIZE))
+
+
+class FieldGuide:
+    """One fixed set of raw camera pixels for physically lining up the phone."""
+
+    def __init__(self):
+        self.key = None
+        self.corners = None
+
+    def for_frame(self, index, frame_size):
+        key = (index, frame_size)
+        if key != self.key:
+            self.key = key
+            self.corners = None
+            try:
+                data = json.loads(FIELD_GUIDE_PATH.read_text(encoding="utf-8"))
+                if data["camera"] == index and data["frame_size_hw"] == list(frame_size):
+                    self.corners = field_points(data["corners"], frame_size).tolist()
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                pass
+        return self.corners
+
+    def save(self, index, frame_size, corners):
+        self.key = (index, frame_size)
+        self.corners = corners
+        data = {"camera": index, "frame_size_hw": list(frame_size), "corners": corners}
+        temporary = None
+        try:
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=FIELD_GUIDE_PATH.parent,
+                                    prefix=FIELD_GUIDE_PATH.name, delete=False) as stream:
+                temporary = Path(stream.name)
+                json.dump(data, stream, indent=2)
+            temporary.replace(FIELD_GUIDE_PATH)
+        except OSError as error:
+            print("本次可使用四角，但无法保存固定对位框：", error)
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            print("固定对位框已保存。下次对齐实物四个内角后按 Enter。")
+
+
+def draw_field_guide(preview, corners, frame_size):
+    height, width = frame_size
+    scale = [preview.shape[1] / width, preview.shape[0] / height]
+    points = np.rint(np.asarray(corners) * scale).astype(np.int32)
+    cv2.polylines(preview, [points], True, (65, 65, 65), 2, cv2.LINE_AA)
+    cv2.polylines(preview, [points], True, (171, 171, 171), 1, cv2.LINE_AA)
+    for index, point in enumerate(points):
+        for neighbour in (points[index - 1], points[(index + 1) % 4]):
+            edge = neighbour - point
+            length = np.linalg.norm(edge)
+            if length < 1:
+                continue
+            end = point + np.rint(edge * min(18 / length, 0.35)).astype(np.int32)
+            cv2.line(preview, tuple(point), tuple(end), (29, 29, 29), 5, cv2.LINE_AA)
+            cv2.line(preview, tuple(point), tuple(end), (111, 196, 242), 2, cv2.LINE_AA)
+
+
+def draw_field_guide_hint(preview):
+    label = "Align inner corners    Enter  Use guide    R  Reselect"
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = min(0.48, preview.shape[1] / 490)
+    (width, height), baseline = cv2.getTextSize(label, font, scale, 1)
+    x, y = 9, preview.shape[0] - 12
+    cv2.rectangle(preview, (x - 3, y - height - 5), (x + width + 7, y + baseline + 3), (30, 30, 30), -1)
+    cv2.putText(preview, label, (x + 2, y), font, scale, (244, 244, 241), 1, cv2.LINE_AA)
 
 
 def sample_colour(image, x, y):
@@ -121,22 +199,32 @@ class ClickedBlock:
         return self.last_seen is not None and captured_at-self.last_seen <= .35
 
 
+def _hsv_mask(hsv, hue, tolerance, saturation, value):
+    saturation, value = math.ceil(saturation), math.ceil(value)
+    if tolerance < 0 or saturation > 255 or value > 255:
+        return np.zeros(hsv.shape[:2], np.uint8)
+    if tolerance >= 90:
+        return cv2.inRange(hsv, (0, saturation, value), (179, 255, 255))
+    tolerance = math.floor(tolerance)
+    low, high = hue - tolerance, hue + tolerance
+    mask = cv2.inRange(hsv, (max(0, low), saturation, value), (min(179, high), 255, 255))
+    # Red spans both ends of OpenCV's hue range.
+    if low < 0:
+        mask |= cv2.inRange(hsv, (low + 180, saturation, value), (179, 255, 255))
+    elif high >= 180:
+        mask |= cv2.inRange(hsv, (0, saturation, value), (high - 180, 255, 255))
+    return mask
+
+
 def segment(image, sample, h_tol=10, s_tol=70, v_tol=90, min_area=150, field=None,
-            *, square_side_mm=None, allow_blurred_square=False):
+            *, square_side_mm=None, allow_blurred_square=False, include_mask=True):
     """Grow saturated colour seeds into connected paler/shadowed faces."""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    center = np.asarray(sample, dtype=np.int16)
-    delta_h = np.abs(hsv[:, :, 0].astype(np.int16) - center[0])
-    # Hue is circular in OpenCV: red occurs on both sides of 0/179.
-    hue = np.minimum(delta_h, 180 - delta_h) <= h_tol
-    sat = hsv[:, :, 1] >= max(50, int(center[1]) - s_tol)
-    val = hsv[:, :, 2] >= max(25, int(center[2]) - v_tol)
-    seeds = hue & sat & val
+    hue, saturation, value = map(int, sample)
+    min_value = max(25, value - v_tol)
     # Reflection reduces saturation; exposure changes brightness. Retain a
     # relaxed component only when it contains multiple confident seed pixels.
-    weak_hue = np.minimum(delta_h, 180 - delta_h) <= min(90, h_tol + 3)
-    weak_sat = hsv[:, :, 1] >= max(50, int(center[1]) - 2 * s_tol)
-    mask = (weak_hue & weak_sat & val).astype(np.uint8) * 255
+    mask = _hsv_mask(hsv, hue, h_tol + 3, max(50, saturation - 2 * s_tol), min_value)
     if field and field.get("valid") and field.get("polygon_px"):
         roi = np.zeros(image.shape[:2], np.uint8)
         cv2.fillConvexPoly(roi, np.rint(field["polygon_px"]).astype(np.int32), 255)
@@ -144,18 +232,21 @@ def segment(image, sample, h_tol=10, s_tol=70, v_tol=90, min_area=150, field=Non
     kernel = np.ones((3, 3), np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    count, labels, stats, centers = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    seed_counts = np.bincount(labels[seeds].ravel(), minlength=count)
+    left, top, width, height = cv2.boundingRect(mask)
+    if width == 0:
+        return (mask if include_mask else None), []
+    bounds = np.s_[top:top+height, left:left+width]
+    count, labels, stats, centers = cv2.connectedComponentsWithStats(mask[bounds], connectivity=8)
     keep = np.zeros(count, np.uint8)
     regions = []
     for index in range(1, count):
         x, y, width, height, area = map(int, stats[index])
-        if area < min_area or seed_counts[index] < 3:
+        if area < min_area:
             continue
+        component = (labels[y:y + height, x:x + width] == index).astype(np.uint8)
+        contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        contour = max(contours, key=cv2.contourArea)
         if square_side_mm is not None:
-            component = (labels[y:y + height, x:x + width] == index).astype(np.uint8)
-            contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            contour = max(contours, key=cv2.contourArea)
             short, long = sorted(cv2.minAreaRect(contour)[1])
             mm_per_pixel = FIELD_MM / (SIZE - 1)
             max_side = 1.8 if allow_blurred_square else 1.65
@@ -175,19 +266,24 @@ def segment(image, sample, h_tol=10, s_tol=70, v_tol=90, min_area=150, field=Non
                     continue
             elif len(corners) != 4:
                 continue
+        x += left
+        y += top
+        seeds = _hsv_mask(hsv[y:y+height, x:x+width], hue, h_tol,
+                          max(50, saturation - s_tol), min_value)
+        if cv2.countNonZero(cv2.bitwise_and(seeds, component)) < 3:
+            continue
         keep[index] = 255
-        if square_side_mm is None:
-            component = (labels[y:y + height, x:x + width] == index).astype(np.uint8)
-            contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-            contour=max(contours,key=cv2.contourArea)
         cx, cy = map(float, centers[index])
         regions.append({
-            "x_mm": round(cx * FIELD_MM / (SIZE - 1), 1),
-            "y_mm": round((SIZE - 1 - cy) * FIELD_MM / (SIZE - 1), 1),
+            "x_mm": round((cx + left) * FIELD_MM / (SIZE - 1), 1),
+            "y_mm": round((SIZE - 1 - (cy + top)) * FIELD_MM / (SIZE - 1), 1),
             "area_px": area, "bbox_px": [x, y, width, height],
             "contour_px": (contour.reshape(-1,2)+[x,y]).tolist(),
         })
-    return keep[labels], sorted(regions, key=lambda region: (region["x_mm"], region["y_mm"]))
+    if include_mask:
+        mask.fill(0)
+        mask[bounds] = keep[labels]
+    return (mask if include_mask else None), sorted(regions, key=lambda region: (region["x_mm"], region["y_mm"]))
 
 
 def detect_midline(image, *, max_dimension=900):
@@ -354,7 +450,7 @@ def demo_image():
 def select_corners(image):
     name = "1 - Corners: TL TR BR BL | Enter: confirm | R: reset | Esc: quit"
     scale = min(1100 / image.shape[1], 720 / image.shape[0], 1)
-    preview = cv2.resize(image, None, fx=scale, fy=scale)
+    preview = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
     points = []
     message = "Click TL, TR, BR, BL. Target colour: yellow."
 
@@ -448,7 +544,7 @@ def inspect_photo(image, corners, source, capture=None):
                 else:
                     result = annotated(image, [], field)
                 draw_robot(result, robot, calibrated=True, field_mm=FIELD_MM)
-                cv2.imshow(name, cv2.resize(result, (PREVIEW, PREVIEW)))
+                cv2.imshow(name, cv2.resize(result, (PREVIEW, PREVIEW), interpolation=cv2.INTER_AREA))
                 cv2.imshow(controls, cv2.resize(mask, (420, 420), interpolation=cv2.INTER_NEAREST))
                 previous = state
             key = cv2.waitKey(1 if live else 30) & 0xFF
@@ -487,30 +583,41 @@ def inspect_photo(image, corners, source, capture=None):
         cv2.destroyAllWindows()
 
 
-def inspect_camera(index):
+def inspect_camera(index, field_guide=False):
     """Preview a Windows webcam, then reuse the calibrated photo controls."""
     name = "Camera | N: next | P: previous | Enter: select corners | Esc: quit"
     capture = None
     marker_enabled = True
+    guide = FieldGuide() if field_guide else None
     try:
         while True:
             if capture is None:
                 print(f"打开摄像头 {index}；N 下一个，P 上一个，Enter 选四角，Esc 退出。")
                 capture = LatestCamera(index)
             ok, frame = capture.read()
+            fixed = None
             if ok and frame is not None:
                 scale = min(1100 / frame.shape[1], 720 / frame.shape[0], 1)
-                preview = cv2.resize(frame, None, fx=scale, fy=scale)
+                preview = cv2.resize(frame, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
                 if marker_enabled:
                     draw_robot(preview, detect_robot(preview))
+                if guide:
+                    fixed = guide.for_frame(index, frame.shape[:2])
+                    if fixed is not None:
+                        draw_field_guide(preview, fixed, frame.shape[:2])
             else:
                 preview = np.zeros((360, 800, 3), np.uint8)
                 cv2.putText(preview, "No video. Check DroidCam, or press N / P.",
                             (15, 120), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
             cv2.putText(preview, f"Camera {index} | N/P: switch | W: marker | S: save",
-                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, min(.65,preview.shape[1]/900), (0, 255, 0), 1)
-            cv2.putText(preview, "Enter: calibrate field | Esc: quit",
-                        (10, 48), cv2.FONT_HERSHEY_SIMPLEX, min(.6,preview.shape[1]/900), (0, 255, 0), 1)
+                        (10, 25), cv2.FONT_HERSHEY_SIMPLEX, min(.65,preview.shape[1]/900), (0, 255, 0), 1,
+                        cv2.LINE_AA)
+            if fixed is not None:
+                draw_field_guide_hint(preview)
+            else:
+                cv2.putText(preview, "Enter: calibrate field | Esc: quit",
+                            (10, 48), cv2.FONT_HERSHEY_SIMPLEX, min(.6,preview.shape[1]/900), (0, 255, 0), 1,
+                            cv2.LINE_AA)
             cv2.imshow(name, preview)
             key = cv2.waitKey(1) & 0xFF
             if key == 27 or cv2.getWindowProperty(name, cv2.WND_PROP_VISIBLE) < 1:
@@ -533,12 +640,17 @@ def inspect_camera(index):
                 index = max(0, index + (1 if key in (ord("n"), ord("N")) else -1))
                 capture.release()
                 capture = None
-            elif key in (10, 13) and ok and frame is not None:
+            elif (key in (10, 13) or (guide and key in (ord("r"), ord("R")))) and ok and frame is not None:
                 cv2.destroyAllWindows()
-                selected = select_corners(frame)
+                reuse = fixed is not None and key in (10, 13)
+                selected = (rectify(frame, fixed), fixed) if reuse else select_corners(frame)
                 if selected is None:
-                    return
+                    if not guide:
+                        return
+                    continue
                 image, corners = selected
+                if guide and not reuse and detect_midline(image).get("valid"):
+                    guide.save(index, frame.shape[:2], corners)
                 source = {"type": "camera", "index": index, "frame_size_hw": frame.shape[:2]}
                 print("点击方块中心取色；S 保存当前帧，R 重新校正，Esc 退出。请固定手机和场地。")
                 if not inspect_photo(image, corners, source, capture):
@@ -746,6 +858,7 @@ def main():
     parser.add_argument("--robot-photo", action="store_true", help="仅检查照片中的ArUco车顶标记，无窗口，配合照片路径和 --output")
     parser.add_argument("--camera", nargs="?", const=0, type=int, metavar="INDEX",
                         help="实时摄像头识别，默认编号 0；预览时 N/P 切换摄像头")
+    parser.add_argument("--field-guide", action="store_true", help="预览中显示固定场地四角对位框")
     parser.add_argument("--batch", nargs="+", metavar="PHOTO", help="无窗口批量检查：检测中线、分区及朝黄色区的方向")
     parser.add_argument("--video", metavar="FILE", help="逐帧识别视频并导出标注视频和优先级 JSON，无音轨")
     parser.add_argument("--rank-results", metavar="FOLDER", help="对已保存的批量检测结果增加候选推送优先级")
@@ -784,7 +897,7 @@ def main():
     if args.camera is not None:
         if args.camera < 0 or args.image or args.demo or args.batch:
             parser.error("--camera 需要非负编号，不能与照片、--demo 或 --batch 同用")
-        inspect_camera(args.camera)
+        inspect_camera(args.camera, field_guide=args.field_guide)
         return
     if args.batch:
         if not (0 <= args.sample_hsv[0] <= 179 and all(0 <= v <= 255 for v in args.sample_hsv[1:])):
@@ -810,6 +923,7 @@ def main():
 
 
 if __name__ == "__main__":
+    enable_system_dpi_awareness()
     try:
         main()
     except (ValueError, OSError, subprocess.SubprocessError, cv2.error) as error:

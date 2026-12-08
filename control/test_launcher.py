@@ -34,7 +34,7 @@ def main():
                 assert ('--host' in args) == (mode != '2')
                 assert '--single-push' not in args
                 assert ('--multi-push' in args) == (mode == '8')
-                assert ('--midfield' in args) == (mode == '8')
+                assert ('--cross-line' in args) == (mode == '8')
                 assert '--one-delivery' not in args
                 assert Path(args[3]).is_file()
             launcher.save_settings({'ip': '192.168.1.8', 'camera': 3, 'mode': '7'})

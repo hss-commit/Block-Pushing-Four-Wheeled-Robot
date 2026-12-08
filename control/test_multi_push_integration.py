@@ -23,8 +23,10 @@ from vision.robot_vision import detect_robot
 
 def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False, turn_breakaway=False,
           occlude_contact=False, marker_dropout=False, continuous=False, rolling_marker_loss=False,
-          live_edge_stop=False, rolling_lease_loss=False, midfield=False):
-    control=MultiPushControl(field_guided=local,midfield=midfield)
+          live_edge_stop=False, rolling_lease_loss=False, midfield=False, reverse_breakaway=False,
+          match_timeout=False, stale_push=False, short_delivery=False, cross_line=False):
+    control=MultiPushControl(field_guided=local,midfield=midfield,cross_line=cross_line)
+    midfield=control.midfield
     ages=[]
     original_update=control.update
     def checked_update(robot,blocks,field,captured,now,link_at,**kwargs):
@@ -39,6 +41,14 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
     world['occluded_frames']=0
     world['occluded_blocks']=set()
     world['marker_dropout_frames']=0
+    world['stale_push_frames']=0
+    world['short_injected']=False
+    track_blocks=app.MovingBlocks.update
+
+    def checked_track(tracker,*args,**kwargs):
+        if match_timeout and control.finished:
+            raise ValueError('AMBIGUOUS BLOCK TRACK')
+        return track_blocks(tracker,*args,**kwargs)
     drive_wheels=None
     drive_expiry=-math.inf
     drive_segments=0
@@ -52,9 +62,15 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
         world['blocks']={'a':[600.,700.],'b':[400.,700.]}
     if midfield:
         world['blocks']={'a':[410.,715.],'b':[790.,705.]}
+        if reverse_breakaway:
+            world['blocks']['c']=[600.,740.]
+            world['reverse_unlocked']=False
         world['heading']=-math.pi/2+.45
         if marker_dropout:
             world.update(x=580.,y=820.,heading=math.radians(155))
+        if short_delivery:
+            world.update(x=600.,y=760.,heading=-math.pi/2)
+            world['blocks']={'a':[600.,690.],'b':[870.,725.]}
     config=dict(marker_id=0,marker_size_mm=50,body_length_mm=100,body_width_mm=200,
                 center_offset_right_mm=0,center_offset_forward_mm=0)
     class Handler(BaseHTTPRequestHandler):
@@ -84,10 +100,18 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
     class Camera:
         def read(self):
             nonlocal rolling_marker_missing
-            world['now']+=.08;world['frames']+=1
+            world['now']+=.04 if world.pop('cadence_frame',False) else .08
+            world['frames']+=1
+            if match_timeout and world['pending'] and not control.finished:
+                world['now']+=88
             if rolling_lease_loss and drive_wheels:
                 world['now']+=.36
             self.captured_at=world['now']
+            if (stale_push and control.state=='PUSH' and math.isfinite(control.best_cost) and
+                    world['stale_push_frames']<16):
+                world['stale_push_frames']+=1
+                world['now']+=.28
+                world['pending'].clear()
             if drive_wheels and self.captured_at<drive_expiry:
                 left,right=drive_wheels
                 world['heading']+=(right-left)*.08/130
@@ -119,6 +143,11 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                             if abs(point[0]-world['x'])<20 and 40<world['y']-point[1]<75:
                                 point[1]=min(point[1],world['y']-62)
             world['pending'].clear()
+            if (short_delivery and control.state=='RELEASE' and control.completed==1 and
+                    not world['short_injected']):
+                block=min(world['blocks'].values(),key=lambda point:math.dist(point,control.release_point))
+                block[:]=[float(control.release_point[0]),293.]
+                world['short_injected']=True
             if live_edge_stop and any(path=='/step' for path,_ in world['requests']):
                 world.update(x=600.,y=85.,heading=-math.pi/2)
             image=np.full((1200,1200,3),(200,90,20),np.uint8);image[600:]=(20,220,240)
@@ -134,6 +163,10 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
             else:
                 image[y-50:y+50,x-50:x+50]=cv2.cvtColor(marker,cv2.COLOR_GRAY2BGR)
             for block_id,(bx,by) in world['blocks'].items():
+                if (short_delivery and world['short_injected'] and control.state=='RELEASE' and
+                        abs(bx-world['x'])<40 and abs(by-world['y'])<40):
+                    # The roof occludes a block beneath it, including during retreat.
+                    continue
                 if occlude_contact and control.state=='PUSH' and control.contact_anchor is not None:
                     ox,oy=bx-world['x'],by-world['y']
                     ahead=ox*math.cos(world['heading'])+oy*math.sin(world['heading'])
@@ -143,7 +176,11 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                         world['occluded_blocks'].add(block_id)
                         continue
                 bx,by=round(bx),round(1200-by)
-                cv2.rectangle(image,(bx-10,by-10),(bx+9,by+9),(0,0,230),-1)
+                value=95 if cross_line and block_id=='b' and not live_edge_stop else 230
+                cv2.rectangle(image,(bx-10,by-10),(bx+9,by+9),(0,0,value),-1)
+                if cross_line and block_id=='a' and not live_edge_stop:
+                    # A reddish-orange sample at the centre of a red block.
+                    cv2.rectangle(image,(bx-4,by-4),(bx+4,by+4),(27,122,195),-1)
             return True,image
         def release(self): world['released']=True
 
@@ -167,8 +204,16 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                 if turn_breakaway and data['direction'][0] in ('left','right'):
                     world['turn_unlocked']=not gentle
                 if midfield and data['direction'][0] in ('forward','backward'):
-                    assert gentle and 'turn_profile' not in data,data
-                world['pending'].append(data['direction'][0])
+                    assert 'turn_profile' not in data,data
+                    assert gentle or (cross_line and control.state in ('APPROACH','PUSH')) or (
+                        data['direction']==['backward'] and
+                        (cross_line or reverse_breakaway and control.state=='RELEASE')),data
+                direction=data['direction'][0]
+                if reverse_breakaway and direction=='backward' and control.state=='RELEASE' and not gentle:
+                    world['reverse_unlocked']=True
+                if not (reverse_breakaway and direction=='backward' and control.state=='RELEASE'
+                        and not world['reverse_unlocked']):
+                    world['pending'].append(direction)
                 duration={'medium':.06,'fine':.035}.get(data.get('turn_profile',[''])[0],.08 if gentle else .12)
                 world['observe_after']=world['now']+duration+.02
             if self.path=='/drive':
@@ -211,6 +256,13 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                 stack.enter_context(patch('urllib.request.OpenerDirector.open',
                     lambda opener,request,**kwargs:LocalResponse(request)))
             def key(*args):
+                if (cross_line and not live_edge_stop and 'cadence_step' not in world and
+                        world['pending'] and control.state=='APPROACH'):
+                    world['cadence_step']=len(world['requests'])
+                    world['cadence_frame']=True
+                    world['now']+=.24
+                if cross_line and control.last_plan['reason']=='WAITING FOR BLUE BLOCKS':
+                    return 27
                 if rolling_marker_loss and rolling_stop_at is not None:
                     return 27
                 if live_edge_stop and control.finished:
@@ -223,14 +275,18 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                     world['space_after_finish']=world.get('space_after_finish',0)+1
                     return 32 if world['space_after_finish']<=3 else 27
                 delivered=local and not midfield and control.completed==2 and control.state=='SELECT'
-                return 27 if control.finished or delivered or world['frames']>(750 if midfield else 2400) else 32 if control.last_plan.get('can_start') else 0
+                frame_limit=1150 if midfield else 2400
+                return 27 if control.finished or delivered or world['frames']>frame_limit else 32 if control.last_plan.get('can_start') else 0
             mode_args=launcher.command({'ip':'127.0.0.1','camera':0},'8')[3:]
-            if not midfield:
-                mode_args.remove('--midfield')
-            mode_args[-1]=f'http://127.0.0.1:{server.server_port}'
+            if not cross_line:
+                mode_args.remove('--cross-line')
+                if midfield:
+                    mode_args.append('--midfield')
+            mode_args[mode_args.index('--host')+1]=f'http://127.0.0.1:{server.server_port}'
             for obj,name,value in (
                 (app.sys,'argv',mode_args),
                 (app,'OUTPUT',Path(folder)),(app,'MultiPushControl',lambda *args,**kwargs:control),
+                (app.MovingBlocks,'update',checked_track),
                 (control,'update',checked_update),
                 (app,'detect_robot',lambda image,**kwargs:detect_robot(image,config,**kwargs)),
                 (app,'calibration',lambda index:(Camera(),[],0,(1200,1200))),
@@ -239,29 +295,69 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                 (app,'show_stopped_error',lambda name,error,**kwargs:(_ for _ in ()).throw(AssertionError(str(error)))),
                 (cv2,'namedWindow',lambda *args:None),(cv2,'destroyAllWindows',lambda:None),
                 (cv2,'imshow',lambda *args:None),(cv2,'getWindowProperty',lambda *args:1),
-                (cv2,'setMouseCallback',lambda name,callback:callback(cv2.EVENT_LBUTTONDOWN,239 if midfield else 233,283 if midfield else 292,0,None)),
+                (cv2,'setMouseCallback',lambda name,callback:callback(
+                    cv2.EVENT_LBUTTONDOWN,350 if short_delivery else 239 if midfield else 233,
+                    297 if short_delivery else 283 if midfield else 292,0,None)),
                 (cv2,'waitKey',key),
             ): stack.enter_context(patch.object(obj,name,value))
             app.main()
             events=[json.loads(line) for path in Path(folder).glob('*/events.jsonl')
                     for line in path.read_text(encoding='utf-8').splitlines()]
+        if match_timeout:
+            assert control.state=='STOPPED' and control.completed==0,control.last_plan
+            assert control.last_plan['reason']=='MATCH TIME LIMIT / STOP',control.last_plan
+            commands=[e for e in events if e['event']=='command']
+            steps=[i for i,e in enumerate(commands) if e['command']!='stop']
+            assert len(steps)==1 and commands[steps[0]+1]['plan']['reason']=='MATCH TIME LIMIT / STOP'
+            print('PASS: match deadline immediately stops and retains the parking reason despite ambiguous frames')
+            return
+        if cross_line and not live_edge_stop:
+            sample=next(e for e in events if e['event']=='colour_sample')
+            assert 13<=sample['hsv'][0]<=18 and sample['segmentation_hsv'][0]==176,sample
+            assert control.active and control.last_plan['reason']=='WAITING FOR BLUE BLOCKS',control.last_plan
+            assert control.completed==2 and all(500<b[1]<585 for b in world['blocks'].values()),world['blocks']
+            assert sum(e['event']=='start_accepted' for e in events)==1
+            return_at=next(i for i,e in enumerate(events) if e.get('plan',{}).get('reason')=='RETURN ROUTE TO NEXT BLOCK')
+            assert any(e['event']=='command' and e['command'] in ('left','right') and
+                       e['plan']['state']=='APPROACH' and e['plan']['completed']==1 for e in events[return_at+1:])
+            assert sum(e.get('plan',{}).get('reason') in ('CROSS-LINE PUSH COMPLETE / REVERSE NEXT',
+                                                       'BLOCK SEEN ACROSS LINE / REVERSE NEXT')
+                       for e in events if e['event']=='plan')==2
+            assert not any(path in ('/drive','/pulse') for path,_ in world['requests'])
+            assert world['requests'][world['cadence_step']][0]=='/step',world['requests']
+            assert not any(e['event']=='command' and e['command']=='stop' and
+                           'REVERSE NEXT' in e['plan']['reason'] for e in events)
+            print('PASS: menu 8 pushes two blocks just across the line, reverses and waits for more')
+            return
         if midfield and not live_edge_stop:
-            if control.state!='DONE' or control.completed!=2:
-                for event in [e for e in events if e['event']=='command'][-32:]:
-                    plan=event['plan']
-                    print(event['command'],plan['reason'],plan.get('robot_center_mm'),plan.get('goal_mm'),
-                          plan.get('heading_error_deg'),event.get('drive_wheels'))
-            assert control.state=='DONE' and control.completed==2,(control.last_plan,world['x'],world['y'],world['blocks'])
-            assert world['occluded_blocks']=={'a','b'} and all(b[1]<285 for b in world['blocks'].values()),world['blocks']
+            deliveries=len(world['blocks'])
+            if control.state!='DONE' or control.completed!=deliveries:
+                for plan in [e['plan'] for e in events if e['event']=='plan' and
+                             e['plan']['reason']!='WAIT FOR FRAME AFTER STEP'][-24:]:
+                    print(plan['state'],plan['reason'],plan.get('completed'),plan.get('target_ids'))
+            assert control.state=='DONE' and control.completed==deliveries,(control.last_plan,world['x'],world['y'],world['blocks'])
+            assert world['occluded_blocks']==set(world['blocks']) and all(b[1]<285 for b in world['blocks'].values()),world['blocks']
             midpoints=[e['plan']['goal_mm'][1] for e in events if e.get('event')=='plan' and
                        'CAR AT YELLOW MIDFIELD' in e['plan']['reason']]
-            assert len(midpoints)==2 and all(abs(y-300)<=12 for y in midpoints),midpoints
+            attempts=deliveries+int(short_delivery)
+            assert len(midpoints)==attempts and all(abs(y-300)<=12 for y in midpoints),midpoints
+            if short_delivery:
+                assert world['short_injected']
+                assert any(e.get('plan',{}).get('reason')=='BLOCK SHORT / RETRY AFTER BLUE BLOCKS'
+                           for e in events)
             assert sum(e['event']=='start_accepted' for e in events)==1
             assert sum(e['event']=='start_rejected' for e in events)==3
+            if stale_push:
+                assert world['stale_push_frames']==16
+                waits=[e['plan'] for e in events if e.get('event')=='plan' and
+                       'STALE VISION / LINK' in e['plan']['reason'] and e['plan']['state']=='PUSH']
+                assert waits and all(p['command']=='stop' and p['target_ids'] for p in waits),waits
             assert not any(path in ('/drive','/pulse') for path,_ in world['requests'])
             straight=[e for e in events if e['event']=='command' and e['command'] in ('forward','backward')]
             assert {e['command'] for e in straight}=={'forward','backward'}
-            assert all(e['step_ms']==80 and e['response']['gentle_straight_speed']==.05 for e in straight)
+            stronger=[e for e in straight if e['step_ms']==120]
+            assert len(stronger)==int(reverse_breakaway),stronger
+            assert all(e['step_ms'] in (80,120) and e['response']['gentle_straight_speed']==.05 for e in straight)
             if marker_dropout:
                 assert world['marker_dropout_frames']==12
                 stopped=[e['plan'] for e in events if e.get('event')=='plan' and
@@ -269,10 +365,13 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                 assert stopped and all(plan['command']=='stop' and plan['target_ids'] for plan in stopped)
             assert len([e for e in events if e['event']=='command' and
                         e['plan']['reason']=='CAR AT YELLOW MIDFIELD / REVERSE NEXT' and
-                        e['command']=='stop'])==2
+                        e['command']=='stop'])==attempts
             assert any(data.get('direction')==['backward'] for _,data in world['requests'])
             assert world['requests'][-1][0]=='/stop'
-            print('PASS: one menu 8 start, two midfield deliveries with hidden blocks, retreat and verification after each')
+            print(f'PASS: one menu 8 start, {deliveries} verified midfield deliveries with hidden blocks'
+                  + (' and recovery from stalled reverse' if reverse_breakaway else '')
+                  + (' and stale-frame recovery during push' if stale_push else '')
+                  + (' and a second attempt on the short final block' if short_delivery else ''))
             return
         if preview_delay:
             assert ages and max(ages)<=.2, ages
@@ -342,10 +441,19 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
         server.shutdown();server.server_close();thread.join(timeout=2)
 
 
-if __name__=='__main__' and '--midfield' in sys.argv:
-    check(in_process=True,local=True,occlude_contact=True,midfield=True)
+if __name__=='__main__' and '--cross-line' in sys.argv:
+    check(in_process=True,local=True,occlude_contact=True,cross_line=True)
+elif __name__=='__main__' and '--midfield' in sys.argv:
+    check(in_process=True,local=True,midfield=True,match_timeout=True)
+    check(in_process=True,local=True,occlude_contact=True,midfield=True,stale_push=True)
+    check(in_process=True,local=True,occlude_contact=True,midfield=True,short_delivery=True)
+    check(in_process=True,local=True,occlude_contact=True,midfield=True,reverse_breakaway=True)
 elif __name__=='__main__':
-    check(in_process=True,local=True,occlude_contact=True,midfield=True)
+    check(in_process=True,local=True,occlude_contact=True,cross_line=True)
+    check(in_process=True,local=True,midfield=True,match_timeout=True)
+    check(in_process=True,local=True,occlude_contact=True,midfield=True,stale_push=True)
+    check(in_process=True,local=True,occlude_contact=True,midfield=True,short_delivery=True)
+    check(in_process=True,local=True,occlude_contact=True,midfield=True,reverse_breakaway=True)
     check(in_process='--in-process' in sys.argv)
     check(in_process='--in-process' in sys.argv,local=True)
     check(in_process='--in-process' in sys.argv,local=True,occlude_contact=True,marker_dropout=True)

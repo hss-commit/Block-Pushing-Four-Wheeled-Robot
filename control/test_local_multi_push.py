@@ -154,6 +154,66 @@ def check_rear_waypoint():
     assert control.state=='SELECT' and plan['command']=='stop',plan
 
 
+def check_midfield_reverse_approach_progress():
+    control=MultiPushControl(field_guided=True,midfield=True)
+    blocks=(Block('a',850,700),)
+    pose=robot(600,800,-math.pi/2)
+    control.update(pose,blocks,FIELD,1,1,1)
+    assert control.start()
+    control.update(pose,blocks,FIELD,1.1,1.1,1.1)
+    control.state='APPROACH'
+    control.path=[(600,950)]
+    control.approach_reverse=None
+    control.progress_at=1.1;control.best_cost=math.inf
+    plan=control.update(pose,blocks,FIELD,1.2,1.2,1.2)
+    assert plan['command']=='backward' and not plan.get('standard_step'),plan
+
+    stalled=deepcopy(control)
+    plan=stalled.update(pose,blocks,FIELD,2.3,2.3,2.3)
+    assert plan['command']=='backward' and plan.get('standard_step'),plan
+    assert stalled.progress_at==1.2
+    plan=stalled.update(pose,blocks,FIELD,5.3,5.3,5.3)
+    assert plan['reason']=='APPROACH / NO CAR PROGRESS',plan
+
+    # The car gets closer even as its tail drifts within the reverse tolerance.
+    for now,y,drift in ((2.5,805,5),(3.8,810,12),(5.3,815,20)):
+        pose=robot(600,y,math.radians(-90+drift))
+        plan=control.update(pose,blocks,FIELD,now,now,now)
+        assert plan['command']=='backward' and not plan.get('standard_step'),plan
+        assert control.progress_at==now
+
+
+def check_midfield_approach_leaves_room_to_align():
+    control=MultiPushControl(field_guided=True,midfield=True)
+    blocks=(Block('a',600,820),)
+    def body_pose(x,y,heading):
+        pose=robot(x,y,heading)
+        hull=np.asarray(pose['body_polygon_px'])
+        center=np.asarray(pose['center_px'])
+        pose['body_polygon_px']=(center+1.2*(hull-center)).tolist()
+        return pose
+
+    pose=body_pose(610,940,math.pi/2)
+    radius=np.linalg.norm(np.asarray(pose['body_polygon_px'])-pose['center_px'],axis=1).max()*1200/1199
+    control.update(pose,blocks,FIELD,1,1,1)
+    assert control.start()
+    plan=control.update(pose,blocks,FIELD,1.1,1.1,1.1)
+    assert control.state=='APPROACH',plan
+    x,y=control.task.approach_mm
+    assert x==600 and y>820,plan
+    assert y+radius+60<1200,plan
+    control.update(body_pose(605,960,math.pi/2),blocks,FIELD,1.2,1.2,1.2)
+    plan=control.update(body_pose(x,y,math.pi/2),blocks,FIELD,1.3,1.3,1.3)
+    assert plan['reason']=='WAYPOINT REACHED',plan
+    for index in range(1,17):
+        now=1.3+.1*index
+        pose=body_pose(x,y,math.pi/2-index*math.pi/16)
+        plan=control.update(pose,blocks,FIELD,now,now,now)
+        if control.state=='PUSH':
+            break
+    assert control.state=='PUSH' and plan['reason']=='MIDFIELD PUSH ROUTE SET',plan
+
+
 def check_release_handoff():
     def at_delivery():
         control=MultiPushControl(field_guided=True)
@@ -366,6 +426,36 @@ def check_midfield_verification():
     assert control.start()
     for now in (.1,.2,.3):
         observe(760,initial,now)
+    # The parked block is past the chassis sweep, but inside the carried
+    # block's swept path. A late observation must still prevent contact.
+    obstructed=deepcopy(control)
+    obstacles=(other,Block('already-delivered',600,208))
+    plan=obstructed.update(robot(600,720,-math.pi/2),obstacles,FIELD,.4,.4,.4)
+    assert plan['command']=='stop' and obstructed.active and obstructed.state=='PUSH',plan
+    briefly_blocked=deepcopy(obstructed)
+    plan=briefly_blocked.update(robot(600,720,-math.pi/2),(other,),FIELD,.9,.9,.9)
+    assert plan['command']=='forward' and plan['target_ids']==['a'],plan
+    interrupted_blockage=deepcopy(obstructed)
+    blocked_pose=robot(600,720,-math.pi/2)
+    interrupted_blockage.update(blocked_pose,obstacles,FIELD,.6,1.,1.)
+    plan=interrupted_blockage.update(blocked_pose,obstacles,FIELD,1.3,1.3,1.3)
+    assert plan['command']=='stop' and interrupted_blockage.active,plan
+    for now in (.65,.9,1.2):
+        plan=obstructed.update(robot(600,720,-math.pi/2),obstacles,FIELD,now,now,now)
+        assert plan['command']=='stop',plan
+    assert obstructed.finished and plan['reason']=='MIDFIELD PUSH PATH BLOCKED',plan
+
+    paused=deepcopy(control)
+    push_pose=robot(600,720,-math.pi/2)
+    assert paused.update(push_pose,(other,),FIELD,.4,.4,.4)['command']=='forward'
+    for now in (.5,1.,2.,3.,4.,5.):
+        plan=paused.update(push_pose,(other,),FIELD,now-.25,now,now)
+        assert plan['command']=='stop' and paused.state=='PUSH',plan
+    plan=paused.update(push_pose,(other,),FIELD,5.2,5.2,5.2)
+    assert plan['command']=='forward' and plan['target_ids']==['a'],plan
+    plan=paused.update(push_pose,(other,),FIELD,9.3,9.3,9.3)
+    assert paused.finished and plan['reason']=='NO CAR PROGRESS TOWARD MIDFIELD',plan
+
     field_dropout=deepcopy(control)
     pose=robot(600,720,-math.pi/2)
     plan=field_dropout.update(pose,(other,),{'valid':False},.4,.4,.4)
@@ -390,6 +480,67 @@ def check_midfield_verification():
     observe(rear_y,(other,),1.75)
     x,y=control.release_point
 
+    for ids in (('new-a','new-b'),('a','a')):
+        unstable=deepcopy(control)
+        for now in (1.8,2.0,2.4):
+            index=int(now==2.0)
+            candidate=Block(ids[index],x+(22 if index else -22),y)
+            plan=unstable.update(robot(600,rear_y,-math.pi/2),(candidate,other),FIELD,now,now,now)
+        assert unstable.completed==0 and unstable.state=='RELEASE',plan
+
+    delayed=deepcopy(control)
+    pose=robot(600,rear_y,-math.pi/2)
+    visible=(Block('a',x,y),other)
+
+    parked_neighbor=deepcopy(control)
+    parked_neighbor.verified['parked']='parked'
+    parked_neighbor.completed=1
+    for now in (1.8,2.1,2.4):
+        plan=parked_neighbor.update(pose,(Block('parked',x,y),other),FIELD,now,now,now)
+    assert parked_neighbor.completed==1 and parked_neighbor.state=='RELEASE',plan
+
+    repeated=deepcopy(control)
+    repeated.verified['a']='first-a'
+    repeated.unverified_ids.add('first-a')
+    repeated.completed=1
+    renumbered=(Block('new-a',x,y),other)
+    for now in (1.8,2.1,2.4):
+        plan=repeated.update(pose,renumbered,FIELD,now,now,now)
+    assert repeated.completed==1 and repeated.state=='SELECT',plan
+    assert not repeated.unverified_ids and repeated.verified['new-a']=='first-a',plan
+
+    interrupted=deepcopy(control)
+    for now in (2.1,2.7,3.3,3.9):
+        plan=interrupted.update(pose,(other,),FIELD,now-.3,now,now)
+        assert plan['command']=='stop' and interrupted.state=='RELEASE',plan
+        interrupted.update(pose,(other,),FIELD,now+.05,now+.05,now+.05)
+    plan=interrupted.update(pose,(other,),FIELD,4.3,4.3,4.3)
+    assert interrupted.state=='SELECT' and interrupted.completed==0,plan
+
+    def observe_delayed(now, age):
+        return delayed.update(pose,visible,FIELD,now-age,now,now)
+
+    observe_delayed(1.8,0)
+    observe_delayed(2.1,0)
+    plan=observe_delayed(2.35,.15)
+    assert delayed.completed==0,plan
+    assert observe_delayed(2.45,0)['completed']==1
+
+    frame_gap=deepcopy(control)
+    for now in (1.8,2.55):
+        plan=frame_gap.update(pose,visible,FIELD,now,now,now)
+    assert frame_gap.completed==0,plan
+    for now in (2.85,3.15):
+        plan=frame_gap.update(pose,visible,FIELD,now,now,now)
+    assert frame_gap.completed==1,plan
+
+    blinking=deepcopy(control)
+    for index in range(17):
+        now=1.8+index*.16
+        blocks=(Block('a',x,y),other) if index%2 else (other,)
+        plan=blinking.update(pose,blocks,FIELD,now,now,now)
+    assert blinking.state=='SELECT' and blinking.completed==0,plan
+
     # A detection carrying the old ID is outside the expected release position.
     for now in (1.8,2.35):
         plan=observe(rear_y,(Block('a',x+100,y),other),now)
@@ -408,16 +559,246 @@ def check_midfield_verification():
         plan=observe(rear_y,revealed,now)
     assert control.completed==1 and control.state=='SELECT',plan
 
+    control.required_deliveries=control.completed
+    sparse=deepcopy(control)
+    for acquired,now in ((4.0,4.0),(4.35,4.5),(5.15,5.15)):
+        plan=sparse.update(pose,revealed[:1],FIELD,acquired,now,now)
+        assert sparse.active and plan['command']=='stop',plan
+    for now in (5.45,5.73):
+        plan=sparse.update(pose,revealed[:1],FIELD,now,now,now)
+    assert plan['state']=='DONE',plan
+
+    # The field cannot be declared clear while a recently seen blue block is missing.
+    recent=(Block('recent',900,700),)
+    for now in (4.0,4.55):
+        plan=control.update(robot(600,rear_y,-math.pi/2),revealed[:1],FIELD,now,now,now,
+                            recent_obstacles=recent)
+    assert control.active and plan['command']=='stop',plan
+    plan=observe(rear_y,revealed[:1],4.65)
+    assert control.active and plan['command']=='stop',plan
+    for now in (5.1,5.65,6.15,6.65,7.2):
+        plan=observe(rear_y,revealed[:1],now)
+    assert plan['state']=='STOPPED' and 'DELIVERIES UNVERIFIED' in plan['reason'],plan
+
+
+def check_midfield_recovers_release():
+    control=MultiPushControl(field_guided=True,midfield=True)
+    other=Block('b',900,700)
+
+    def observe(run,y,blocks,now):
+        return run.update(robot(600,y,-math.pi/2),blocks,FIELD,now,now,now)
+
+    initial=(Block('a',600,690),other)
+    observe(control,760,initial,0)
+    assert control.start()
+    for now in (.1,.2,.3):
+        observe(control,760,initial,now)
+    for frame,y in enumerate(range(720,299,-40),start=1):
+        observe(control,y,(other,),.3+frame*.1)
+    observe(control,300,(other,),1.5)
+    assert control.state=='RELEASE',control.last_plan
+
+    stalled=deepcopy(control)
+    assert not observe(stalled,300,(other,),1.6).get('standard_step')
+    plan=observe(stalled,300,(other,),2.7)
+    assert plan['command']=='backward' and plan.get('standard_step'),plan
+    assert not observe(stalled,300,(other,),2.9).get('standard_step')
+    assert observe(stalled,300,(other,),6)['reason']=='RELEASE / NO CAR PROGRESS'
+    blocked=deepcopy(control)
+    plan=observe(blocked,300,(other,Block('rear',600,380)),2.7)
+    assert plan['command']=='stop' and not plan.get('standard_step'),plan
+    assert blocked.active,plan
+    assert observe(blocked,300,(other,),2.8)['command']=='backward'
+
+    timed=deepcopy(control)
+    plan=timed.update({},(),{},87.0,88.1,87.0)
+    assert plan['command']=='stop' and plan['state']=='STOPPED' and timed.finished,plan
+    assert 'MATCH TIME LIMIT' in plan['reason'] and plan['completed']==0,plan
+    assert timed._invalid('WAITING FOR CAR STATUS / AUTO RECHECK')==plan
+
+    for y,now in ((340,1.6),(380,1.7)):
+        observe(control,y,(other,),now)
+    assert control.state=='RELEASE',control.last_plan
+    x,y=control.release_point
+    late=deepcopy(control)
+    observe(late,420,(other,),1.8)
+    observe(late,420,(other,),4.1)
+    plan=observe(late,420,(Block('a',x,y),other),4.25)
+    assert late.state=='RELEASE' and late.completed==0,plan
+    plan=observe(late,420,(Block('a',x,y),other),4.5)
+    assert late.state=='RELEASE' and late.completed==0,plan
+    plan=observe(late,420,(Block('a',x,y),other),4.8)
+    assert late.state=='SELECT' and late.completed==1,plan
+
+    for verified in (Block('new-a',x,y),None,Block('short-a',x,293)):
+        run=deepcopy(control)
+        # Temporary misses and a marginal observation must not end the run.
+        for now in (1.8,2.2,2.7):
+            plan=observe(run,420,(other,),now)
+            assert run.active and run.state=='RELEASE' and run.completed==0,plan
+        blocks=(verified,other) if verified else (other,)
+        for now in (2.9,3.2,3.5,3.85,4.15,4.4,4.5):
+            plan=observe(run,420,blocks,now)
+            if run.state=='SELECT':
+                break
+        assert run.active and run.state=='SELECT',plan
+        assert run.completed==int(verified is not None and verified.y<285),plan
+        if verified is not None and verified.y==293:
+            retry=deepcopy(run)
+            plan=observe(retry,420,(verified,),4.6)
+            assert plan['target_ids']==['short-a'] and retry.completed==0,plan
+            for index,retry_y in enumerate((420,380,340,300,340,380,420)):
+                plan=observe(retry,retry_y,(verified,),4.7+index*.1)
+            twice_short=deepcopy(retry)
+            for now in (5.45,5.85,6.25,6.65,7.05,7.45,7.85):
+                plan=observe(twice_short,420,(verified,),now)
+            assert twice_short.state=='SELECT' and twice_short.completed==0,plan
+            assert not twice_short.short_retries,plan
+            for now in (5.45,5.75,6.05):
+                plan=observe(retry,420,(Block('short-a',x,240),),now)
+            assert retry.completed==1 and retry.state=='SELECT',plan
+        plan=observe(run,420,blocks,4.6)
+        assert plan['target_ids']==['b'],plan
+
+
+def check_cross_line_start_from_yellow():
+    control=MultiPushControl(field_guided=True,cross_line=True)
+    pose=robot(425,194,math.pi/2)
+    blocks=(Block('a',430,720),)
+    control.update(pose,blocks,FIELD,0,0,0)
+    assert control.start(0)
+    plan=control.update(pose,blocks,FIELD,.1,.1,.1)
+    assert plan['command']=='forward' and plan.get('standard_step'),plan
+    # A block just beyond the gentle sweep rules out the stronger pulse.
+    plan=control.update(pose,blocks+(Block('nearby',425,285),),FIELD,.2,.2,.2)
+    assert plan['command']=='forward' and not plan.get('standard_step'),plan
+    plan=control.update({'detected':False,'reason':'DUPLICATE ROBOT MARKER ID'},blocks,FIELD,.3,.3,.3)
+    assert plan['command']=='stop' and plan['reason'].startswith('DUPLICATE ROBOT MARKER ID'),plan
+
+    run=MultiPushControl(field_guided=True,cross_line=True)
+    heading=math.radians(82.65)
+    pose=robot(368,360,heading)
+    blocks=(Block('a',430,740),)
+    run.update(pose,blocks,FIELD,0,0,0)
+    assert run.start(0)
+    plan=run.update(pose,blocks,FIELD,.1,.1,.1)
+    assert plan['command']=='forward' and plan.get('standard_step'),plan
+    plan=run.update(robot(382,416,heading),blocks,FIELD,.8,.8,.8)
+    assert run.active and not run.finished,plan
+    plan=run.update(robot(440,416,heading),blocks,FIELD,.9,.9,.9)
+    assert run.active and not run.finished,plan
+    plan=run.update(robot(10,416,heading),blocks,FIELD,1,1,1)
+    assert plan['reason']=='CAR BODY OUTSIDE FIELD',plan
+
+
+def check_cross_line_handoff():
+    control=MultiPushControl(field_guided=True,cross_line=True)
+    pose=robot(600,760,-math.pi/2)
+    block=Block('a',600,690)
+    control.update(pose,(block,),FIELD,0,0,0)
+    assert control.start(0)
+    for now in (.1,.2,.3):
+        control.update(pose,(block,),FIELD,now,now,now)
+    assert control.state=='PUSH',control.last_plan
+    assert control.last_plan.get('standard_step'),control.last_plan
+    seen_across=deepcopy(control)
+    for y,now in ((720,.4),(680,.5)):
+        seen_across.update(robot(600,y,-math.pi/2),(),FIELD,now,now,now)
+    delivered=Block('a',600,580)
+    plan=seen_across.update(robot(600,650,-math.pi/2), (delivered,),FIELD,.6,.6,.6)
+    assert seen_across.state=='RELEASE',plan
+
+    drifting=deepcopy(seen_across)
+    turned=robot(600,650,math.radians(-80))
+    plan=drifting.update(turned,(delivered,),FIELD,.7,.7,.7)
+    assert plan['command']=='backward' and plan.get('standard_step'),plan
+    blocked=deepcopy(seen_across)
+    plan=blocked.update(turned,(delivered,Block('rear',600,725)),FIELD,.7,.7,.7)
+    assert plan['command']=='stop' and 'REVERSE PATH BLOCKED' in plan['reason'],plan
+
+    for index,y in enumerate(range(720,599,-40),start=1):
+        now=.3+index*.1
+        control.update(robot(600,y,-math.pi/2),(),FIELD,now,now,now)
+        if control.state=='RELEASE':
+            break
+    assert control.state=='RELEASE',control.last_plan
+    for y,now in ((630,.8),(670,.9),(710,1.0)):
+        heading=math.radians(-65) if y==710 else -math.pi/2
+        plan=control.update(robot(600,y,heading),(),FIELD,now,now,now)
+        if control.state=='SELECT':
+            break
+    assert control.state=='SELECT' and control.completed==0,plan
+    assert 'UNVERIFIED, CONTINUE' in plan['reason'],plan
+    pose=robot(600,y,-math.pi/2)
+    plan=control.update(pose,(),FIELD,1.1,1.1,1.1)
+    assert control.active and plan['reason']=='WAITING FOR BLUE BLOCKS',plan
+    next_block=(Block('b',600,860),)
+    plan=control.update(pose,next_block,FIELD,1.2,1.2,1.2)
+    assert plan['reason']=='RETURN ROUTE TO NEXT BLOCK' and plan['target_ids']==['b'],plan
+    assert len(control.path)>1 and abs(control.path[0][0]-600)>50,control.path
+    plan=control.update(pose,next_block,FIELD,1.3,1.3,1.3)
+    assert plan['command'] in ('left','right'),plan
+    plan=control.update(pose,next_block,FIELD,88,88,88)
+    assert plan['reason']=='MATCH TIME LIMIT / STOP',plan
+
+
+def check_cross_line_skips_blocked_approach():
+    control=MultiPushControl(field_guided=True,cross_line=True)
+    pose=robot(600,350,math.pi/2)
+    blocks=(Block('a',600,800),Block('b',900,800))
+    control.update(pose,blocks,FIELD,0,0,0)
+    assert control.start(0)
+    plan=control.update(pose,blocks,FIELD,.1,.1,.1)
+    assert plan['target_ids']==['a'],plan
+    control.path=[(600,700),(600,920)]
+    blocked=blocks+(Block('yellow',600,427),)
+    plan=control.update(pose,blocked,FIELD,.2,.2,.2)
+    assert plan['reason']=='APPROACH BLOCKED / TRY NEXT BLUE BLOCK',plan
+    plan=control.update(pose,blocks,FIELD,.3,.3,.3)
+    assert plan['target_ids']==['b'],plan
+
+
+def check_midfield_target_loss():
+    control=MultiPushControl(field_guided=True,midfield=True)
+    pose=robot(600,760,-math.pi/2)
+    other=Block('b',900,700)
+    initial=(Block('a',600,690),other)
+    control.update(pose,initial,FIELD,0,0,0)
+    assert control.start()
+    plan=control.update(pose,initial,FIELD,.1,.1,.1)
+    assert plan['target_ids']==['a'] and control.state=='ALIGN',plan
+    blocked=deepcopy(control)
+    late_obstacle=Block('already-delivered',600,208)
+    plan=blocked.update(pose,initial+(late_obstacle,),FIELD,.2,.2,.2)
+    assert plan['command']=='stop' and blocked.state=='SELECT' and blocked.target_lock is None,plan
+    plan=blocked.update(pose,initial+(late_obstacle,),FIELD,.3,.3,.3)
+    assert plan['target_ids']==['b'],plan
+
+    plan=control.update(pose,(other,),FIELD,.2,.2,.2)
+    assert plan['command'] in ('stop','backward') and plan['target_ids']==['a'],plan
+    plan=control.update(pose,(other,),FIELD,2.8,2.8,2.8)
+    assert plan['command']=='stop' and control.state=='SELECT' and control.active,plan
+    assert control.completed==0 and 'a' in control.unverified_ids,plan
+    plan=control.update(pose,(other,),FIELD,2.9,2.9,2.9)
+    assert plan['target_ids']==['b'],plan
+
 
 if __name__=='__main__':
     check_recovery()
     check_deliveries()
     check_detection_dropout()
     check_rear_waypoint()
+    check_midfield_reverse_approach_progress()
+    check_midfield_approach_leaves_room_to_align()
     check_release_handoff()
     check_contact_occlusion()
     check_contact_association()
     check_target_commitment()
     check_reveal_after_replan()
     check_midfield_verification()
+    check_midfield_recovers_release()
+    check_cross_line_start_from_yellow()
+    check_cross_line_handoff()
+    check_cross_line_skips_blocked_approach()
+    check_midfield_target_loss()
     print('PASS: two deliveries; hidden contact transport/reveal/verify; drift/stall/obstacle stops; measured-only association hints')

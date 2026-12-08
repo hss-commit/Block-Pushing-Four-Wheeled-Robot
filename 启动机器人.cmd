@@ -6,5 +6,10 @@ if not exist ".venv\Scripts\python.exe" (
     pause
     exit /b 1
 )
-".venv\Scripts\python.exe" -X utf8 "control\launcher.py"
+if /i "%~1"=="--cli" (
+    ".venv\Scripts\python.exe" -X utf8 "control\launcher.py"
+    if errorlevel 1 pause
+    exit /b
+)
+start "" ".venv\Scripts\pythonw.exe" -X utf8 "control\launcher_gui.py"
 if errorlevel 1 pause

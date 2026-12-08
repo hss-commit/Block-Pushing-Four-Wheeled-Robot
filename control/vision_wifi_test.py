@@ -38,17 +38,18 @@ class WifiLink:
         # A local car must never be reached through the PC's web proxy.
         self.opener = build_opener(ProxyHandler({}))
 
-    def request(self, path, data=None):
+    def request(self, path, data=None, *, timeout=None):
         payload = None if data is None else urlencode(data).encode("ascii")
         request = Request(self.host+path, data=payload,
                           headers={"Content-Type":"application/x-www-form-urlencoded"})
         started = time.perf_counter()
+        timeout = self.request_timeout if timeout is None else timeout
         try:
-            with self.opener.open(request, timeout=self.request_timeout) as response:
+            with self.opener.open(request, timeout=timeout) as response:
                 result = json.loads(response.read(4096).decode("utf-8"))
         except OSError as error:
             raise OSError(f'{path} 请求失败（{(time.perf_counter()-started)*1000:.0f}ms，'
-                          f'等待上限{self.request_timeout:g}s）：{error}') from error
+                          f'等待上限{timeout:g}s）：{error}') from error
         if not isinstance(result,dict) or result.get("protocol") != PROTOCOL:
             raise ValueError("ESP32 程序不匹配，请烧录视觉无线联动测试工程")
         return result
@@ -58,6 +59,7 @@ class WifiLink:
         if result.get("pulse_ms") != 250 or result.get("result") != "ready":
             raise ValueError("ESP32 测试协议或动作时长不匹配")
         self.stop()
+        return result
 
     def pulse(self):
         result = self.request("/pulse", {"id":uuid.uuid4().hex})
