@@ -15,6 +15,7 @@ MODES = {
     '4': ('进阶：只自动接近（含转向，先验轮向）', 'control/vision_approach_test.py', []),
     '5': ('键盘遥控（按住持续走，松开停车）', 'control/keyboard_remote.py', []),
     '8': ('比赛推块（推过中线，退开再找下一块）', 'control/vision_approach_test.py', ['--multi-push', '--cross-line']),
+    '9': ('四麦轮比赛推块', 'control/mecanum_push.py', []),
 }
 
 MODE_ALIASES = dict.fromkeys(('1', '6', '7'), '8')
@@ -71,6 +72,16 @@ def check_dimensions(mode):
         raise ValueError('尚未填写车体长宽，请先设置车顶码和车体尺寸。')
 
 
+def check_mecanum_connection(ip):
+    from control.mecanum_match import MecanumLink
+
+    link = MecanumLink(address(ip))
+    try:
+        link.check()
+    finally:
+        link.close()
+
+
 def command(settings, mode):
     mode = MODE_ALIASES.get(mode, mode)
     _, script, extra = MODES[mode]
@@ -78,7 +89,8 @@ def command(settings, mode):
     if mode != '5':
         args += ['--camera', str(settings['camera'])]
     if mode != '2':
-        args += ['--host', 'http://' + address(settings['ip'])]
+        host = address(settings['ip'])
+        args += ['--host', host if mode == '9' else 'http://' + host]
     return args
 
 
@@ -154,17 +166,16 @@ def main():
             except (OSError, ValueError) as error:
                 print(error)
                 continue
+        if mode not in ('2', '8', '9'):
             print('正在检查小车连接（不会发送运动指令）……')
             try:
-                check_connection(settings['ip'], mode in ('4', '5', '8'))
+                check_connection(settings['ip'], mode in ('4', '5'))
             except (OSError, ValueError) as error:
                 print(f'未能连接：{error}')
                 print('请确认电脑和小车均已加入Robot-Test热点，小车已供电。')
                 print('IP可能因重新联网而变化；输入S修改，或选2先看画面。')
                 continue
             print('连接检查通过。测试程序仍会按原时限检查通信。')
-            if mode == '8':
-                print('多块推送使用车端限时短步，每步重新观察。')
         settings['mode'] = mode
         save_settings(settings)
         print('正在打开：' + MODES[mode][0])

@@ -74,11 +74,16 @@ def field_points(corners, frame_size):
     return points
 
 
-def rectify(image, corners):
-    points = field_points(corners, image.shape[:2])
+def field_transform(corners, frame_size, *, turns=0):
+    points = field_points(corners, frame_size)
     target = np.float32([[0, 0], [SIZE - 1, 0], [SIZE - 1, SIZE - 1], [0, SIZE - 1]])
-    matrix = cv2.getPerspectiveTransform(points, target)
-    return cv2.warpPerspective(image, matrix, (SIZE, SIZE))
+    if turns:
+        target = np.roll(target, turns, axis=0)
+    return cv2.getPerspectiveTransform(points, target)
+
+
+def rectify(image, corners, *, turns=0):
+    return cv2.warpPerspective(image, field_transform(corners, image.shape[:2], turns=turns), (SIZE, SIZE))
 
 
 class FieldGuide:
@@ -216,15 +221,80 @@ def _hsv_mask(hsv, hue, tolerance, saturation, value):
     return mask
 
 
+def _red_pair(component, rect, side_px, min_area, origin):
+    short, long = sorted(rect[1])
+    if not (.52 * side_px <= short <= 2.5 * side_px and 1.55 * side_px <= long <= 3.05 * side_px):
+        return []
+    center = rect[0]
+    if short <= 1.6 * side_px and 1.65 * short <= long <= 2.8 * short:
+        box = cv2.boxPoints(rect)
+        edges = np.roll(box, -1, axis=0) - box
+        direction = max(edges, key=lambda edge: edge @ edge) / long
+    else:
+        # Offset or corner-touching blocks can have an almost square combined box.
+        depth = cv2.distanceTransform(np.pad(component, 1), cv2.DIST_L2, 5)[1:-1, 1:-1]
+        cores = np.uint8(depth >= max(.26 * side_px, .62 * depth.max()))
+        _, _, stats, centers = cv2.connectedComponentsWithStats(cores)
+        peaks = centers[1:][stats[1:, cv2.CC_STAT_AREA] >= .05 * side_px ** 2]
+        if len(peaks) != 2:
+            return []
+        direction = peaks[1] - peaks[0]
+        separation = np.linalg.norm(direction)
+        if not .7 * side_px <= separation <= 2.05 * side_px:
+            return []
+        direction /= separation
+        center = peaks.mean(axis=0)
+    y, x = np.nonzero(component)
+    points = np.column_stack((x, y))
+    depths = (points - center) @ direction
+    halves = (points[depths < 0], points[depths >= 0])
+    if min(map(len, halves)) < max(min_area, .30 * side_px ** 2):
+        return []
+    regions = []
+    for half in halves:
+        left, top, width, height = cv2.boundingRect(half.astype(np.int32))
+        part = np.zeros((height, width), np.uint8)
+        part[half[:, 1] - top, half[:, 0] - left] = 255
+        contours, _ = cv2.findContours(part, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if len(contours) != 1:
+            return []
+        contour = contours[0]
+        narrow, wide = sorted(cv2.minAreaRect(contour)[1])
+        if narrow < .45 * side_px or wide > 1.75 * narrow or cv2.contourArea(contour) < .55 * narrow * wide:
+            return []
+        x, y = (half.mean(axis=0) + origin) * FIELD_MM / (SIZE - 1)
+        x0, y0 = left + origin[0], top + origin[1]
+        regions.append({
+            'x_mm': round(float(x), 1), 'y_mm': round(float(FIELD_MM - y), 1),
+            'area_px': len(half), 'bbox_px': [x0, y0, width, height],
+            'contour_px': (contour.reshape(-1, 2) + [x0, y0]).tolist(),
+        })
+    return regions
+
+
+def competition_red_mask(image, hsv=None):
+    if hsv is None:
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (0, 95, 48), (14, 255, 255))
+    mask |= cv2.inRange(hsv, (150, 80, 48), (179, 255, 255))
+    return mask & cv2.compare(cv2.subtract(image[:, :, 2], image[:, :, 1]), 28, cv2.CMP_GE)
+
+
 def segment(image, sample, h_tol=10, s_tol=70, v_tol=90, min_area=150, field=None,
-            *, square_side_mm=None, allow_blurred_square=False, include_mask=True):
+            *, square_side_mm=None, allow_blurred_square=False, include_mask=True,
+            competition_red=False):
     """Grow saturated colour seeds into connected paler/shadowed faces."""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
     hue, saturation, value = map(int, sample)
     min_value = max(25, value - v_tol)
     # Reflection reduces saturation; exposure changes brightness. Retain a
     # relaxed component only when it contains multiple confident seed pixels.
-    mask = _hsv_mask(hsv, hue, h_tol + 3, max(50, saturation - 2 * s_tol), min_value)
+    if competition_red:
+        # Let red on the blue and yellow halves have different brightness
+        # and hue, while rejecting orange floor highlights.
+        mask = competition_red_mask(image, hsv)
+    else:
+        mask = _hsv_mask(hsv, hue, h_tol + 3, max(50, saturation - 2 * s_tol), min_value)
     if field and field.get("valid") and field.get("polygon_px"):
         roi = np.zeros(image.shape[:2], np.uint8)
         cv2.fillConvexPoly(roi, np.rint(field["polygon_px"]).astype(np.int32), 255)
@@ -247,18 +317,30 @@ def segment(image, sample, h_tol=10, s_tol=70, v_tol=90, min_area=150, field=Non
         contours, _ = cv2.findContours(component, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         contour = max(contours, key=cv2.contourArea)
         if square_side_mm is not None:
-            short, long = sorted(cv2.minAreaRect(contour)[1])
+            rect = cv2.minAreaRect(contour)
+            short, long = sorted(rect[1])
             mm_per_pixel = FIELD_MM / (SIZE - 1)
-            max_side = 1.8 if allow_blurred_square else 1.65
-            max_aspect = 1.55 if allow_blurred_square else 1.4
-            if (short * mm_per_pixel < .6 * square_side_mm or
+            if competition_red:
+                pieces = _red_pair(component, rect, square_side_mm / mm_per_pixel,
+                                   min_area, (left + x, top + y))
+                if pieces:
+                    regions.extend(pieces)
+                    keep[index] = 255
+                    continue
+            max_side = 2 if competition_red else 1.8 if allow_blurred_square else 1.65
+            max_aspect = 2 if competition_red else 1.55 if allow_blurred_square else 1.4
+            min_side = .43 if competition_red else .6
+            if (short * mm_per_pixel < min_side * square_side_mm or
                     long * mm_per_pixel > max_side * square_side_mm or long > max_aspect * short):
                 continue
             outline = cv2.convexHull(contour) if allow_blurred_square else contour
             corners = cv2.approxPolyDP(outline, .035 * cv2.arcLength(outline, True), True)
             if not cv2.isContourConvex(corners):
                 continue
-            if allow_blurred_square:
+            if competition_red:
+                if cv2.contourArea(contour) < .60 * short * long:
+                    continue
+            elif allow_blurred_square:
                 # Compression can notch a cube's silhouette. Use the hull
                 # for corners and the original pixels for the fill check.
                 fill = cv2.contourArea(contour) / (short * long)
@@ -268,10 +350,11 @@ def segment(image, sample, h_tol=10, s_tol=70, v_tol=90, min_area=150, field=Non
                 continue
         x += left
         y += top
-        seeds = _hsv_mask(hsv[y:y+height, x:x+width], hue, h_tol,
-                          max(50, saturation - s_tol), min_value)
-        if cv2.countNonZero(cv2.bitwise_and(seeds, component)) < 3:
-            continue
+        if not competition_red:
+            seeds = _hsv_mask(hsv[y:y+height, x:x+width], hue, h_tol,
+                              max(50, saturation - s_tol), min_value)
+            if cv2.countNonZero(cv2.bitwise_and(seeds, component)) < 3:
+                continue
         keep[index] = 255
         cx, cy = map(float, centers[index])
         regions.append({
@@ -355,7 +438,7 @@ def detect_midline(image, *, max_dimension=900):
             "target_colour": "yellow"}
 
 
-def classify_regions(regions, field):
+def classify_regions(regions, field, *, arrows=True):
     """Conservative bbox-side classification; no motion command is produced."""
     for region in regions:
         region["half"] = "unknown"
@@ -372,7 +455,7 @@ def classify_regions(regions, field):
         half = "yellow" if distances.min() > band else "blue" if distances.max() < -band else "on_line"
         region["half"] = half
         region["suggestion"] = "HOLD" if half == "yellow" else "TOWARD YELLOW"
-        if half != "yellow":
+        if arrows and half != "yellow":
             centre = np.array([x + (w-1)/2, y + (h-1)/2])
             distance = float((centre - origin) @ normal)
             depth = max(w, h) * 2 + band
@@ -380,13 +463,14 @@ def classify_regions(regions, field):
     return regions
 
 
-def annotated(image, regions, field=None, calibrated=True, details=False, priority=None):
+def annotated(image, regions, field=None, calibrated=True, details=False, priority=None, *, summary=True):
     result = image.copy()
     if field is not None:
         if field["valid"]:
             start, end = [tuple(np.rint(p).astype(int)) for p in field["endpoints_px"]]
             cv2.line(result, start, end, (255, 255, 255), 4, cv2.LINE_AA)
             cv2.line(result, start, end, (255, 0, 255), 2, cv2.LINE_AA)
+    if field is not None and summary:
         status = "MIDLINE DETECTED | TARGET: YELLOW" if field["valid"] else "MIDLINE UNKNOWN | NO DIRECTION"
         cv2.putText(result, status, (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
                     (255, 0, 255), 2, cv2.LINE_AA)

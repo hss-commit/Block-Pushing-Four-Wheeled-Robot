@@ -21,7 +21,6 @@ from control import vision_approach_test as app
 from control.single_push_control import SinglePushControl
 from control.straight_push_control import StraightPush
 from strategy.planner import Config
-from vision.robot_vision import detect_robot
 from vision.test_robot_vision import paste_marker, TEST_CONFIG
 
 
@@ -103,9 +102,9 @@ def check(case='push', distance=100):
             for obj, name, value in (
                 (app.sys, 'argv', argv), (app, 'OUTPUT', Path(folder)),
                 (app, 'StraightPush' if round_trip else 'SinglePushControl', lambda *args: control),
-                (app, 'detect_robot', lambda image, **kwargs: detect_robot(image, TEST_CONFIG, **kwargs)),
+                (app, 'load_config', lambda: TEST_CONFIG),
                 (app, 'calibration', lambda index: (Camera(), [], 0, (1200, 1200))),
-                (app, 'rectify', lambda frame, corners: frame),
+                (app, 'rectify', lambda frame, corners, **kwargs: frame),
                 (app, 'show_stopped_error', error_window),
                 (app.time, 'monotonic', lambda: world['now']),
                 (cv2, 'namedWindow', lambda *args: None),

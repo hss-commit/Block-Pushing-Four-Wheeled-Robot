@@ -69,6 +69,19 @@ def main():
     assert np.linalg.norm(np.array(offset['center_px'])-[419.3,359.9])<2,offset
     warped=cv2.warpPerspective(image,cv2.getPerspectiveTransform(np.float32([[0,0],[799,0],[799,799],[0,799]]),np.float32([[90,30],[730,80],[790,730],[20,790]])),(800,800),borderValue=(210,210,210))
     assert detect_robot(warped,TEST_CONFIG)['heading_valid']
+    raw=paste_marker(np.full((480,640,3),210,np.uint8),(350,270),28)
+    projection=cv2.getPerspectiveTransform(
+        np.float32([[40,35],[600,45],[580,450],[60,420]]),
+        np.float32([[0,0],[1199,0],[1199,1199],[0,1199]]))
+    corrected=cv2.warpPerspective(raw,projection,(1200,1200))
+    reference=detect_robot(corrected,TEST_CONFIG)
+    fast=detect_robot(corrected,TEST_CONFIG,raw=raw,projection=projection)
+    assert fast['geometry_valid'] and reference['geometry_valid']
+    assert np.linalg.norm(np.array(fast['center_px'])-reference['center_px'])<4
+    assert abs(fast['heading_rad']-reference['heading_rad'])<.04
+    assert detect_robot(corrected,TEST_CONFIG,raw=np.zeros_like(raw),projection=projection)['geometry_valid']
+    paste_marker(raw,(420,290),28)
+    assert detect_robot(corrected,TEST_CONFIG,raw=raw,projection=projection)['reason']=='DUPLICATE ROBOT MARKER ID'
     asset=cv2.imdecode(np.fromfile(Path(__file__).with_name('markers')/'aruco-4x4-50-id0.png',np.uint8),1)
     assert detect_robot(asset,TEST_CONFIG)['marker_id']==0
     invalid=detect_robot(image,{**TEST_CONFIG,'marker_size_mm':0})

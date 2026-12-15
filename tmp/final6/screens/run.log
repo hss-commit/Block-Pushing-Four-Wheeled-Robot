@@ -1,0 +1,2 @@
+MONO_WASM: WebAssembly resource does not have the expected content type "application/wasm", so falling back to slower ArrayBuffer instantiation.
+Inspect result written to file: C:\Users\Admin\Documents\ChatGPT\机电设计机器人\tmp\final6\screens\candidate7.pptx.inspect.ndjson

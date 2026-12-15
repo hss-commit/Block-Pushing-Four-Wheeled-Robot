@@ -57,6 +57,10 @@ def main():
     transform = cv2.getPerspectiveTransform(source, corners)
     photo = cv2.warpPerspective(original, transform, (1450, 1450))
     field = rectify(photo, corners)
+    for turns in (1, 2, 3):
+        aligned = rectify(photo, corners, turns=turns)
+        reference = np.rot90(field, turns)
+        assert np.mean(np.abs(aligned.astype(np.int16) - reference)) < .001
     _, regions = segment(field, [0, 220, 220])
     assert len(regions) == 2, regions
     expected = [(400, 900), (900, 400)]

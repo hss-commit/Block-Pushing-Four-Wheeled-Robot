@@ -17,6 +17,7 @@ from strategy.runtime import Feedback, Observation, StrategyRuntime
 LIVE_EDGE_MARGIN_MM = 60
 STEP_LINK_MAX_AGE_S = .30
 STANDARD_STRAIGHT_SWEEP_MM = 70
+CROSS_LINE_DRIVE_LEASE_MS = 1000
 
 
 class MovingBlocks:
@@ -64,12 +65,12 @@ class MovingBlocks:
         return tuple(Block(key,*point) for key,point in current.items())
 
 
-def route(start, goal, blocks, radius, field=1200, *, edge_margin=0):
+def route(start, goal, blocks, radius, field=1200, *, edge_margin=0, block_margin=15):
     """40mm grid, all observed blocks inflated by the rotating car footprint."""
     start,goal = tuple(map(float,start)),tuple(map(float,goal))
     obstacles = [(float(b.x),float(b.y)) for b in blocks]
     edge=radius+edge_margin
-    clearance=radius+15
+    clearance=radius+block_margin
     clearance2=clearance**2
     def clear(a,b):
         ax,ay=a
@@ -548,7 +549,8 @@ class MultiPushControl:
             self.vision_missing_since=None
         if not self.cross_line:
             self.previous_pose=(center.copy(),heading)
-        radius=float(np.linalg.norm(hull-center,axis=1).max())+15
+        body_radius=float(np.linalg.norm(hull-center,axis=1).max())
+        radius=body_radius+15
         forward=np.array([math.cos(heading),math.sin(heading)])
         front=float(np.max((hull-center)@forward))
         width=float(np.ptp((hull-center)@np.array([-forward[1],forward[0]])))
@@ -609,9 +611,10 @@ class MultiPushControl:
                     return False
             return True
 
+        obstacle_margin=math.sqrt(2)*cfg.block_half_mm+5
+
         def clear_translation(start_hull, travel, ignored_id, edge_margin=0):
             swept_hull=cv2.convexHull(np.float32(np.vstack((start_hull,start_hull+travel))))
-            obstacle_margin=math.sqrt(2)*cfg.block_half_mm+5
             return (np.all(swept_hull>=edge_margin) and np.all(swept_hull<=cfg.field_mm-edge_margin) and
                     all(b.id==ignored_id or
                         cv2.pointPolygonTest(swept_hull,(float(b.x),float(b.y)),True)<-obstacle_margin
@@ -830,21 +833,24 @@ class MultiPushControl:
             ordered=sorted(pending,key=lambda b:math.dist(center,(b.x,b.y)))
             block=ordered[0]
             approach=approach_point(block)
-            return_path=[]
+            approach_path=[]
             returning=self.cross_line and self.release_goal is not None
-            if returning:
+            if self.cross_line:
                 for candidate in ordered:
                     goal=approach_point(candidate)
-                    path=route(center,goal,obstacles,radius,cfg.field_mm,edge_margin=LIVE_EDGE_MARGIN_MM)
+                    path=route(center,goal,obstacles,body_radius,cfg.field_mm,
+                               edge_margin=LIVE_EDGE_MARGIN_MM,block_margin=obstacle_margin)
                     if path:
-                        block,approach,return_path=candidate,goal,path
+                        block,approach,approach_path=candidate,goal,path
                         break
+                if not approach_path:
+                    return self._waiting('WAITING FOR A CLEAR ROUTE BEHIND BLOCK')
             self._lock_target(block,blocks)
             self.task=Decision('TEST','CAPTURE','LOCAL SINGLE BLOCK',target_ids=(block.id,),
                                approach_mm=approach,push_to_mm=(block.x,boundary_y_at(block.x)+push_sign*45),
                                heading_rad=push_heading)
-            self.path=return_path or [approach]
-            if (not return_path and self.midfield and abs(center[0]-block.x)>front and
+            self.path=approach_path or [approach]
+            if (not approach_path and self.midfield and abs(center[0]-block.x)>front and
                     push_sign*(block.y-center[1])<front+cfg.block_half_mm+15):
                 # Get behind the block row before crossing it sideways.
                 self.path.insert(0,(float(center[0]),approach[1]))
@@ -852,8 +858,7 @@ class MultiPushControl:
             self.reverse_approach_blocked=False
             self.state='APPROACH';self.progress_at=now;self.best_cost=math.inf
             if returning:
-                reason='RETURN ROUTE TO NEXT BLOCK' if return_path else 'LOCAL RETURN / NEXT BLOCK'
-                return self.plan('stop',reason,self.path[0])
+                return self.plan('stop','RETURN ROUTE TO NEXT BLOCK',self.path[0])
             # Continue below and issue the first small motion in this frame.
 
         def reachable(choice):
@@ -925,7 +930,10 @@ class MultiPushControl:
                 self.best_cost=math.inf;self.progress_at=now
                 if not self.path:
                     self.state='ALIGN';self.best_cost=math.inf;self.progress_at=now
-                return self.plan('stop','WAYPOINT REACHED')
+                if not (self.cross_line and continuous_drive and after_drive_segment and self.path):
+                    return self.plan('stop','WAYPOINT REACHED')
+                # Check the next leg before giving up a still-valid drive lease.
+                goal=np.array(self.path[0]);distance=math.dist(center,goal)
             for block in (() if local_navigation else obstacles):
                 clearance=radius+15
                 if block.id in self.task.target_ids:
@@ -1202,13 +1210,14 @@ class MultiPushControl:
             correction=max(-10,min(10,round(45*error))) if self.state=='APPROACH' else 0
             left,right=50-correction,50+correction
             duration=min(1.45,max(.25,(distance-15)/100))
-            # Include the final 350ms lease in the swept area.
+            # Include motion through the full lease after the final renewal.
             # Nominal speed only estimates where to look for the end of the segment.
             yaw_rate=(right-left)/130
             parts=12
             swept_points=[]
             position=center.copy()
-            interval=(duration+.35)/parts
+            lease_s=CROSS_LINE_DRIVE_LEASE_MS/1000 if self.cross_line else .35
+            interval=(duration+lease_s)/parts
             for i in range(parts+1):
                 angle=yaw_rate*i*interval
                 swept_points.extend(rotated_hull(angle)+position-center)
@@ -1231,7 +1240,8 @@ class MultiPushControl:
             # The transport selects breakaway steps from observed turn response.
             # Check their larger sweep before authorizing higher power. Never
             # reset the no-progress timer merely because we sent more power.
-            plan['normal_turn_clear']=clear_turn(.35 if command=='left' else -.35)
+            plan['normal_turn_clear']=clear_turn(.35 if command=='left' else -.35,
+                                                 LIVE_EDGE_MARGIN_MM if self.cross_line else 0)
             plan['heading_error_deg']=round(math.degrees(error),2)
         if local_navigation and self.state=='APPROACH':
             plan['approach_reverse']=self.approach_reverse

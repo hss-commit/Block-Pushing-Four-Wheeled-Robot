@@ -668,10 +668,9 @@ def check_cross_line_start_from_yellow():
     control.update(pose,blocks,FIELD,0,0,0)
     assert control.start(0)
     plan=control.update(pose,blocks,FIELD,.1,.1,.1)
-    assert plan['command']=='forward' and plan.get('standard_step'),plan
-    # A block just beyond the gentle sweep rules out the stronger pulse.
-    plan=control.update(pose,blocks+(Block('nearby',425,285),),FIELD,.2,.2,.2)
-    assert plan['command']=='forward' and not plan.get('standard_step'),plan
+    assert plan['state']=='APPROACH' and plan['target_ids']==['a'],plan
+    assert len(control.path)>=2 and control.path[-1][1]>blocks[0].y,control.path
+    assert abs(control.path[0][0]-blocks[0].x)>100,control.path
     plan=control.update({'detected':False,'reason':'DUPLICATE ROBOT MARKER ID'},blocks,FIELD,.3,.3,.3)
     assert plan['command']=='stop' and plan['reason'].startswith('DUPLICATE ROBOT MARKER ID'),plan
 
@@ -682,13 +681,46 @@ def check_cross_line_start_from_yellow():
     run.update(pose,blocks,FIELD,0,0,0)
     assert run.start(0)
     plan=run.update(pose,blocks,FIELD,.1,.1,.1)
-    assert plan['command']=='forward' and plan.get('standard_step'),plan
+    assert plan['state']=='APPROACH' and plan['command'] in ('forward','left','right'),plan
     plan=run.update(robot(382,416,heading),blocks,FIELD,.8,.8,.8)
     assert run.active and not run.finished,plan
     plan=run.update(robot(440,416,heading),blocks,FIELD,.9,.9,.9)
     assert run.active and not run.finished,plan
     plan=run.update(robot(10,416,heading),blocks,FIELD,1,1,1)
     assert plan['reason']=='CAR BODY OUTSIDE FIELD',plan
+
+
+def check_cross_line_route_between_yellow_blocks():
+    control=MultiPushControl(field_guided=True,cross_line=True)
+    pose=robot(604.1,203.4,math.radians(73))
+    px=np.asarray(pose['center_px'])
+    pose['body_polygon_px']=(px+1.12*(np.asarray(pose['body_polygon_px'])-px)).tolist()
+    points=[(325.5,490.9),(345.5,515),(656.6,420.5),(732.3,549.1),
+            (812.5,626),(866.2,627.5),(1041.1,567.4),(1111.4,554.9)]
+    blocks=tuple(Block(str(i),*point) for i,point in enumerate(points))
+    field={**FIELD,'point_px':[705,630],'yellow_normal':[.026,.9997]}
+    control.update(pose,blocks,field,0,0,0)
+    assert control.start(0)
+    plan=control.update(pose,blocks,field,.1,.1,.1,continuous_drive=True)
+    assert plan['state']=='APPROACH' and plan['command']!='stop',plan
+    assert control.path[0][0]<604 and control.path[-1][1]>627,control.path
+
+
+def check_cross_line_rolling_waypoint():
+    control=MultiPushControl(field_guided=True,cross_line=True)
+    pose=robot(400,340,math.pi/2)
+    blocks=(Block('a',870,710),)
+    control.update(pose,blocks,FIELD,0,0,0)
+    assert control.start(0)
+    control.update(pose,blocks,FIELD,.1,.1,.1)
+    control.path=[(400,420),(410,650),(870,900)]
+    sharp=deepcopy(control)
+    sharp.path[1]=(700,420)
+    pose=robot(401,411,math.pi/2)
+    plan=control.update(pose,blocks,FIELD,.6,.6,.6,continuous_drive=True,after_drive_segment=True)
+    assert plan['command']=='forward' and sum(plan['drive_wheels'])==100 and plan['goal_mm']==[410,650],plan
+    plan=sharp.update(pose,blocks,FIELD,.6,.6,.6,continuous_drive=True,after_drive_segment=True)
+    assert 'drive_wheels' not in plan,plan
 
 
 def check_cross_line_handoff():
@@ -798,6 +830,8 @@ if __name__=='__main__':
     check_midfield_verification()
     check_midfield_recovers_release()
     check_cross_line_start_from_yellow()
+    check_cross_line_route_between_yellow_blocks()
+    check_cross_line_rolling_waypoint()
     check_cross_line_handoff()
     check_cross_line_skips_blocked_approach()
     check_midfield_target_loss()

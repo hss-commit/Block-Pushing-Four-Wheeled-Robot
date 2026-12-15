@@ -1,11 +1,51 @@
 """A slow consumer gets the newest frame; failures never replay an old frame."""
 import queue
 import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from threading import Event, Thread
 from unittest.mock import patch
+
+import cv2
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from vision.latest_camera import LatestCamera
+
+
+def check_mjpeg():
+    release=Event()
+    frames=[cv2.imencode('.jpg', np.full((24,32,3), shade, np.uint8))[1].tobytes()
+            for shade in (40,180)]
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self,*args):
+            pass
+
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header('Content-Type','multipart/x-mixed-replace; boundary=frame')
+            self.end_headers()
+            self.wfile.write(b''.join(b'--frame\r\nContent-Type: image/jpeg\r\n\r\n'+frame+b'\r\n'
+                                     for frame in frames))
+            self.wfile.flush()
+            release.wait(1)
+
+    with HTTPServer(('127.0.0.1',0),Handler) as server:
+        thread=Thread(target=server.handle_request,daemon=True)
+        thread.start()
+        camera=LatestCamera(0,mjpeg_url=f'http://127.0.0.1:{server.server_port}/video')
+        try:
+            ok,frame=camera.read()
+            if ok and frame.mean()==40:
+                ok,frame=camera.read()  # TCP can split the two JPEGs across reads.
+            assert ok and frame.shape==(24,32,3) and frame.mean()==180
+            assert camera.read()==(False,None)
+        finally:
+            release.set()
+            camera.release()
+            thread.join(timeout=1)
+    print('PASS: loopback MJPEG returns the latest complete JPEG and never replays it')
 
 
 class Device:
@@ -67,6 +107,7 @@ def main():
     assert device.released and not camera._worker.is_alive()
     assert camera.read() == (False, None)
     print('PASS: slow consumer skips old frames, no duplicate observation, camera loss/error, release')
+    check_mjpeg()
 
 
 if __name__ == '__main__':

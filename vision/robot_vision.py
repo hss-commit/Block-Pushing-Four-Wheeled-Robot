@@ -9,6 +9,9 @@ import numpy as np
 CONFIG_PATH = Path(__file__).with_name('robot_marker.json')
 DICTIONARY = cv2.aruco.getPredefinedDictionary(cv2.aruco.DICT_4X4_50)
 DETECTOR = cv2.aruco.ArucoDetector(DICTIONARY)
+RAW_PARAMETERS = cv2.aruco.DetectorParameters()
+RAW_PARAMETERS.cornerRefinementMethod = cv2.aruco.CORNER_REFINE_SUBPIX
+RAW_DETECTOR = cv2.aruco.ArucoDetector(DICTIONARY, RAW_PARAMETERS)
 
 
 def validate_config(config):
@@ -30,7 +33,7 @@ def load_config():
     return validate_config(json.loads(CONFIG_PATH.read_text(encoding='utf-8')))
 
 
-def detect_robot(image, config=None, *, retry_low_contrast=False):
+def detect_robot(image, config=None, *, retry_low_contrast=False, raw=None, projection=None, near_px=None):
     """Marker top edge points forward; footprint is a projection at roof height."""
     missing = {'detected': False, 'heading_valid': False, 'geometry_valid': False,
                'reason': 'NEED ARUCO 4X4_50 ID 0', 'executable': False}
@@ -38,20 +41,53 @@ def detect_robot(image, config=None, *, retry_low_contrast=False):
         config = load_config() if config is None else validate_config(config)
     except (OSError, ValueError, KeyError, TypeError):
         return {**missing, 'reason': 'INVALID MARKER SETTINGS / USE MENU M'}
-    corners, ids, _ = DETECTOR.detectMarkers(image)
     marker_id = config['marker_id']
-    matches = [] if ids is None else np.flatnonzero(ids.ravel() == marker_id).tolist()
-    if retry_low_contrast and not matches:
-        gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
-        enhanced = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
-        blurred = cv2.GaussianBlur(enhanced, (0, 0), 1.2)
-        sharpened = cv2.addWeighted(enhanced, 1.7, blurred, -.7, 0)
-        corners, ids, _ = DETECTOR.detectMarkers(sharpened)
+    quads = []
+    if raw is not None and projection is not None and raw.shape[0] * raw.shape[1] < image.shape[0] * image.shape[1]:
+        corners, ids, _ = RAW_DETECTOR.detectMarkers(raw)
+        source_area = 0.0
+        if ids is not None:
+            height, width = image.shape[:2]
+            for i in np.flatnonzero(ids.ravel() == marker_id):
+                quad = cv2.perspectiveTransform(corners[i], projection)[0]
+                if (np.all(quad >= 0) and np.all(quad < (width, height))
+                        and cv2.isContourConvex(quad) and abs(cv2.contourArea(quad)) >= 100):
+                    quads.append(quad)
+                    source_area = abs(cv2.contourArea(corners[i]))
+        # Very small source tags can give unstable headings after projection.
+        if len(quads) == 1 and source_area < 140:
+            quads.clear()
+    if not quads:
+        corners, ids, _ = DETECTOR.detectMarkers(image)
         matches = [] if ids is None else np.flatnonzero(ids.ravel() == marker_id).tolist()
-    if len(matches) != 1:
-        return {**missing, 'reason': ('DUPLICATE ROBOT MARKER ID' if matches else
+        if retry_low_contrast and not matches:
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+            enhanced = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
+            blurred = cv2.GaussianBlur(enhanced, (0, 0), 1.2)
+            sharpened = cv2.addWeighted(enhanced, 1.7, blurred, -.7, 0)
+            corners, ids, _ = DETECTOR.detectMarkers(sharpened)
+            matches = [] if ids is None else np.flatnonzero(ids.ravel() == marker_id).tolist()
+            if not matches:
+                # A blurred black border can disappear under adaptive thresholding.
+                _, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+                corners, ids, _ = DETECTOR.detectMarkers(binary)
+                matches = [] if ids is None else np.flatnonzero(ids.ravel() == marker_id).tolist()
+        quads = [corners[i].reshape(4, 2) for i in matches]
+        if not quads and near_px is not None:
+            # Retry a diagonal tag at a different sampling angle, still
+            # requiring a fresh dictionary decode, never a predicted pose.
+            rotation = cv2.getRotationMatrix2D(tuple(map(float, near_px)), 45, 2)
+            rotation[:, 2] += np.array([240., 240.]) - near_px
+            patch = cv2.warpAffine(image, rotation, (480, 480), flags=cv2.INTER_CUBIC)
+            corners, ids, _ = DETECTOR.detectMarkers(patch)
+            if ids is not None:
+                inverse = cv2.invertAffineTransform(rotation)
+                quads = [cv2.transform(corners[i], inverse)[0]
+                         for i in np.flatnonzero(ids.ravel() == marker_id)]
+    if len(quads) != 1:
+        return {**missing, 'reason': ('DUPLICATE ROBOT MARKER ID' if quads else
                     f"NEED ARUCO 4X4_50 ID {config['marker_id']}")}
-    quad = np.float32(corners[matches[0]].reshape(4, 2))
+    quad = np.float32(quads[0])
     if abs(cv2.contourArea(quad)) < 100 or not cv2.isContourConvex(quad):
         return {**missing, 'reason': 'MARKER TOO SMALL / INVALID'}
     half = config['marker_size_mm'] / 2
@@ -78,13 +114,13 @@ def detect_robot(image, config=None, *, retry_low_contrast=False):
             'body_polygon_px': projected[3:].tolist(), 'executable': False}
 
 
-def draw_robot(image, robot, calibrated=False, field_mm=1200):
+def draw_robot(image, robot, calibrated=False, field_mm=1200, *, show_body=True):
     colour = (0,255,0) if robot.get('geometry_valid') else (0,170,255)
     label = 'ROBOT: ' + robot['reason']
     if robot['detected']:
         center = tuple(np.rint(robot['center_px']).astype(int))
         cv2.polylines(image, [np.rint(robot['marker_corners_px']).astype(np.int32)], True, (255,220,0), 2)
-        if robot['geometry_valid']:
+        if robot['geometry_valid'] and show_body:
             cv2.polylines(image, [np.rint(robot['body_polygon_px']).astype(np.int32)], True, colour, 2)
         cv2.drawMarker(image, center, colour, cv2.MARKER_CROSS, 22, 2)
         end = tuple(np.rint(np.array(robot['center_px']) + .65*(np.array(robot['front_px'])-robot['rear_px'])).astype(int))

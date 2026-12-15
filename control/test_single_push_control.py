@@ -173,12 +173,12 @@ def runner_check(fault=None):
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack, redirect_stdout(io.StringIO()):
         for obj,name,value in (
             (runner,'OUTPUT',Path(folder)),
-            (runner,'detect_robot',lambda image,**kwargs:detect_robot(image,TEST_CONFIG,**kwargs)),
+            (runner,'load_config',lambda:TEST_CONFIG),
             (runner.sys,'argv',['vision_approach_test.py','--single-push','--host','http://127.0.0.1']),
             (runner,'SinglePushControl',lambda *args: controller),
             (runner,'DirectionLink',lambda *args: Link()),
             (runner,'calibration',lambda index:(Capture(),[],0,(1200,1200))),
-            (runner,'rectify',lambda frame,corners: frame),
+            (runner,'rectify',lambda frame,corners,**kwargs: frame),
             (runner,'show_stopped_error',stopped_error_window),
             (runner.time,'monotonic',lambda:world['now']),
             (cv2,'namedWindow',lambda *args:None),

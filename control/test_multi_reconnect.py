@@ -30,6 +30,7 @@ def check(idle_failure=False):
             self.last_plan=dict(command='stop',reason='READY',can_start=True)
         def rearm(self):
             self.__init__();self.completed=0
+        def contact_estimate(self,robot): return None
         def stop(self,reason):
             self.active=False;self.finished=True;self.state='STOPPED'
             self.last_plan=dict(command='stop',reason=reason,can_start=False)
@@ -72,12 +73,14 @@ def check(idle_failure=False):
         clicks[0]+=1
     with tempfile.TemporaryDirectory() as folder, ExitStack() as stack, redirect_stdout(io.StringIO()):
         calibration=Mock(return_value=(Capture(),[],0,(1200,1200)))
+        load_config=Mock(return_value={})
         for obj,name,value in (
             (app.sys,'argv',['test','--multi-push','--host','http://127.0.0.1']),
             (app,'OUTPUT',Path(folder)),(app,'MultiPushControl',lambda *args,**kwargs:control),
             (app,'GentleLink',lambda *args:Link()),(app,'calibration',calibration),
-            (app,'rectify',lambda frame,corners:frame),
-            (app,'sample_colour',lambda *args:[0,255,230]),(app,'detect_robot',lambda image,**kwargs:{}),
+            (app,'rectify',lambda frame,corners,**kwargs:frame),
+            (app,'load_config',load_config),
+            (app,'sample_colour',lambda *args:[0,255,230]),(app,'detect_robot',lambda *args,**kwargs:{}),
             (app,'detect_midline',lambda image,**kwargs:{}),
             (app,'segment',lambda *args,**kwargs:(np.zeros((1200,1200),np.uint8),[])),
             (app,'annotated',lambda image,*args,**kwargs:image.copy()),(app,'draw_robot',lambda *args,**kwargs:None),
@@ -92,6 +95,7 @@ def check(idle_failure=False):
         events=[json.loads(line) for path in Path(folder).glob('*/events.jsonl')
                 for line in path.read_text(encoding='utf-8').splitlines()]
         calibration.assert_called_once()
+        load_config.assert_called_once()
     assert sum(e['event']=='start_requested' for e in events)==1
     assert any(e['event']=='start_accepted' for e in events), 'Early SPACE request was discarded'
     if idle_failure:

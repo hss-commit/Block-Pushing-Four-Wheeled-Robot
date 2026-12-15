@@ -1,7 +1,6 @@
 """Launcher checks without opening a camera or connecting to a real vehicle."""
 import io
 import json
-from contextlib import redirect_stdout
 from pathlib import Path
 import sys
 import tempfile
@@ -44,17 +43,8 @@ def main():
                     run.return_value.returncode = 0
                     assert launcher.main() == 0
                     assert run.call_args.args[0] == launcher.command(settings, '8')
-            for status in ({'drive_hold_ms': 2000}, {}):
-                output = io.StringIO()
-                with (patch('builtins.input', side_effect=['8', 'q']),
-                      patch.object(launcher, 'check_connection', return_value=status),
-                      patch.object(launcher.subprocess, 'run') as run, redirect_stdout(output)):
-                    run.return_value.returncode = 0
-                    assert launcher.main() == 0
-                    assert run.call_args.args[0] == launcher.command(settings, '8')
-                    assert '多块推送使用车端限时短步' in output.getvalue()
             launcher.SETTINGS.write_text('broken', encoding='utf-8')
-            # A failed connection must not open the motion program.
+            # Invalid car dimensions must not open the motion program.
             with patch('builtins.input', side_effect=['1', 'q']), patch('vision.robot_vision.load_config', return_value={**TEST_CONFIG, 'body_length_mm': None}), patch.object(launcher, 'check_connection') as check, patch.object(launcher.subprocess, 'run') as run:
                 assert launcher.main() == 0
                 check.assert_not_called()
@@ -66,7 +56,7 @@ def main():
             marker = json.loads(marker_path.read_text(encoding='utf-8'))
             assert marker['body_length_mm'] == 200 and marker['body_width_mm'] == 180
             assert marker['center_offset_forward_mm'] == -10
-            with patch('builtins.input', side_effect=['1', 'q']), patch.object(launcher, 'check_connection', side_effect=OSError('offline')), patch.object(launcher.subprocess, 'run') as run:
+            with patch('builtins.input', side_effect=['4', 'q']), patch.object(launcher, 'check_connection', side_effect=OSError('offline')), patch.object(launcher.subprocess, 'run') as run:
                 assert launcher.main() == 0
                 run.assert_not_called()
             # Preview needs no vehicle; quitting a child returns to the menu.
@@ -80,14 +70,14 @@ def main():
                 assert launcher.main() == 0
                 check.assert_not_called()
                 assert '--host' not in run.call_args.args[0]
-            # Enter reuses the saved mode and address, with preflight first.
+            # Enter reuses the saved mode and address. Menu 8 owns its handshake.
             settings['mode'] = '1'
             launcher.save_settings(settings)
             assert launcher.load_settings()['mode'] == '8'
             with patch('builtins.input', side_effect=['', 'q']), patch.object(launcher, 'check_connection') as check, patch.object(launcher.subprocess, 'run') as run:
                 run.return_value.returncode = 1
                 assert launcher.main() == 0
-                check.assert_called_once_with('192.168.1.8', True)
+                check.assert_not_called()
                 assert run.call_args.args[0] == launcher.command(settings, '8')
     status = {'protocol': 'vision-pulse-v1', 'result': 'ready', 'pulse_ms': 250, 'step_ms': 120}
     class Opener:

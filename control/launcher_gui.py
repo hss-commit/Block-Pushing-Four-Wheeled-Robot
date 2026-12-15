@@ -32,7 +32,9 @@ MODE_DETAILS = {
     '3': ('短动作测试', '摄像头 + 小车 · 单次 250 ms', '先架空车轮。在测试窗口按空格试动，X 停车，Esc 退出。'),
     '4': ('自动接近', '摄像头 + 小车 · 含转向', '对齐内角后按 Enter，R 重选对位框。取色后按空格开始，X 停车。'),
     '5': ('键盘遥控', '小车 · 无需摄像头', '点击遥控窗口，等 CONNECTED 后按住 W/A/S/D，松开停车，Q 或 Esc 退出。'),
-    '8': ('比赛推块', '摄像头 + 小车 · 连续推过中线', '对齐内角后按 Enter，R 重选对位框。取色后按空格开始，X 停车。'),
+    '8': ('比赛推块', '摄像头 + 小车 · 连续推过中线', '按 Enter 手动选四个真实内角。取色后按空格开始，X 停车。'),
+    '9': ('四麦轮比赛推块', '摄像头 + 小车 · 新小车 UDP 固件',
+          '请选择新小车 IP。按 Enter 标定，点击方块取色，空格开始，X 停车。'),
 }
 
 
@@ -246,7 +248,8 @@ class Dashboard:
         self.set_busy(True)
         self.status.set('检查连接中' if check_only else '启动准备中')
         if check_only:
-            self.write('启动台', f'正在读取 {ip} 的 /status。')
+            probe = 'UDP ping' if mode == '9' else '/status'
+            self.write('启动台', f'正在检查 {ip} 的 {probe}。')
         else:
             self.write('启动台', f'准备启动 {MODE_DETAILS[mode][0]}。')
         Thread(target=self.run_job, args=(settings, check_only), daemon=True).start()
@@ -261,7 +264,10 @@ class Dashboard:
                     raise ValueError('当前 Python 缺少 OpenCV 或 NumPy，请使用项目的启动脚本。')
                 stage = '车体尺寸检查'
                 launcher.check_dimensions(mode)
-            if check_only or mode != '2':
+            if check_only and mode == '9':
+                launcher.check_mecanum_connection(settings['ip'])
+                self.messages.put(('启动台', f"四麦轮固件 {settings['ip']} 已响应 UDP ping。"))
+            elif check_only or mode not in ('2', '8', '9'):
                 stage = '小车连接检查'
                 status = launcher.check_connection(settings['ip'], mode in ('4', '5', '8'))
                 self.messages.put(('启动台', f"小车 {settings['ip']} 已响应 · 固件 {status['protocol']} "
@@ -273,7 +279,7 @@ class Dashboard:
 
             stage = '启动测试'
             args = launcher.command(settings, mode)
-            if mode in ('2', '4', '8'):
+            if mode in ('2', '4'):
                 args.append('--field-guide')
             if sys.platform == 'win32':
                 args[0] = str(Path(sys.executable).with_name('python.exe'))
@@ -289,7 +295,7 @@ class Dashboard:
                 code = child.wait()
             self.messages.put(('启动台' if code == 0 else '出错', f'测试已退出，退出码 {code}。'))
             self.messages.put(('完成', '测试已结束' if code == 0 else '测试异常退出'))
-        except (OSError, ValueError, KeyError, ImportError, AttributeError) as error:
+        except (OSError, RuntimeError, ValueError, KeyError, ImportError, AttributeError) as error:
             hint = ' 请核对热点、小车供电和 IP。' if stage == '小车连接检查' else ''
             self.messages.put(('出错', f'{stage}失败：{error}{hint}'))
             self.messages.put(('完成', f'{stage}失败'))

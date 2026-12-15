@@ -1,0 +1,100 @@
+Processing esp32dev (platform: espressif32@7.1.3; board: esp32dev; framework: arduino)
+--------------------------------------------------------------------------------
+Verbose mode can be enabled via `-v, --verbose` option
+CONFIGURATION: https://docs.platformio.org/page/boards/espressif32/esp32dev.html
+PLATFORM: Espressif 32 (7.1.3) > Espressif ESP32 Dev Module
+HARDWARE: ESP32 240MHz, 320KB RAM, 4MB Flash
+DEBUG: Current (cmsis-dap) External (cmsis-dap, esp-bridge, esp-prog, iot-bus-jtag, jlink, minimodule, olimex-arm-usb-ocd, olimex-arm-usb-ocd-h, olimex-arm-usb-tiny-h, olimex-jtag-tiny, tumpa)
+PACKAGES: 
+ - framework-arduinoespressif32 @ 4.20017.260907+sha.dcc1105b 
+ - tool-esptoolpy @ 2.41100.260830 (4.11.0) 
+ - tool-mkfatfs @ 2.0.1 
+ - tool-mklittlefs @ 1.203.210628 (2.3) 
+ - tool-mkspiffs @ 2.230.0 (2.30) 
+ - toolchain-xtensa-esp32 @ 8.4.0+2021r2-patch5
+LDF: Library Dependency Finder -> https://bit.ly/configure-pio-ldf
+LDF Modes: Finder ~ chain, Compatibility ~ soft
+Found 33 compatible libraries
+Scanning dependencies...
+Dependency Graph
+|-- Preferences @ 2.0.0
+|-- WiFi @ 2.0.0
+Building in release mode
+Retrieving maximum program size .pio\build\esp32dev\firmware.elf
+Checking size .pio\build\esp32dev\firmware.elf
+Advanced Memory Usage is available via "PlatformIO Home > Project Inspect"
+RAM:   [=         ]  13.8% (used 45240 bytes from 327680 bytes)
+Flash: [======    ]  56.7% (used 742833 bytes from 1310720 bytes)
+Configuring upload protocol...
+AVAILABLE: cmsis-dap, esp-bridge, esp-prog, espota, esptool, iot-bus-jtag, jlink, minimodule, olimex-arm-usb-ocd, olimex-arm-usb-ocd-h, olimex-arm-usb-tiny-h, olimex-jtag-tiny, tumpa
+CURRENT: upload_protocol = esptool
+Looking for upload port...
+Using manually specified: COM3
+Uploading .pio\build\esp32dev\firmware.bin
+esptool.py v4.11.0
+Serial port COM3
+Connecting....
+Chip is ESP32-D0WDQ6 (revision v1.1)
+Features: WiFi, BT, Dual Core, 240MHz, VRef calibration in efuse, Coding Scheme None
+Crystal is 40MHz
+MAC: 10:52:1c:1e:e4:f4
+Uploading stub...
+Running stub...
+Stub running...
+Changing baud rate to 460800
+Changed.
+Configuring flash size...
+Flash will be erased from 0x00001000 to 0x00005fff...
+Flash will be erased from 0x00008000 to 0x00008fff...
+Flash will be erased from 0x0000e000 to 0x0000ffff...
+Flash will be erased from 0x00010000 to 0x000c6fff...
+SHA digest in image updated
+Compressed 17536 bytes to 12202...
+Writing at 0x00001000... (100 %)
+Wrote 17536 bytes (12202 compressed) at 0x00001000 in 0.4 seconds (effective 341.2 kbit/s)...
+Hash of data verified.
+Compressed 3072 bytes to 146...
+Writing at 0x00008000... (100 %)
+Wrote 3072 bytes (146 compressed) at 0x00008000 in 0.0 seconds (effective 776.3 kbit/s)...
+Hash of data verified.
+Compressed 8192 bytes to 47...
+Writing at 0x0000e000... (100 %)
+Wrote 8192 bytes (47 compressed) at 0x0000e000 in 0.1 seconds (effective 1174.9 kbit/s)...
+Hash of data verified.
+Compressed 749408 bytes to 485116...
+Writing at 0x00010000... (3 %)
+Writing at 0x0001c5d8... (6 %)
+Writing at 0x000273d7... (10 %)
+Writing at 0x000324f1... (13 %)
+Writing at 0x00037a08... (16 %)
+Writing at 0x0003d20c... (20 %)
+Writing at 0x0004277e... (23 %)
+Writing at 0x000479b4... (26 %)
+Writing at 0x0004cb9e... (30 %)
+Writing at 0x00051d43... (33 %)
+Writing at 0x00057088... (36 %)
+Writing at 0x0005c2b1... (40 %)
+Writing at 0x00061668... (43 %)
+Writing at 0x0006691f... (46 %)
+Writing at 0x0006c386... (50 %)
+Writing at 0x00071af2... (53 %)
+Writing at 0x00076f9d... (56 %)
+Writing at 0x0007c1df... (60 %)
+Writing at 0x00081629... (63 %)
+Writing at 0x00086ba6... (66 %)
+Writing at 0x0008c29c... (70 %)
+Writing at 0x00091a76... (73 %)
+Writing at 0x000979b8... (76 %)
+Writing at 0x0009d2a6... (80 %)
+Writing at 0x000a58d4... (83 %)
+Writing at 0x000adc64... (86 %)
+Writing at 0x000b2e3a... (90 %)
+Writing at 0x000b87ca... (93 %)
+Writing at 0x000be065... (96 %)
+Writing at 0x000c36bc... (100 %)
+Wrote 749408 bytes (485116 compressed) at 0x00010000 in 10.9 seconds (effective 549.2 kbit/s)...
+Hash of data verified.
+
+Leaving...
+Hard resetting via RTS pin...
+========================= [SUCCESS] Took 17.73 seconds =========================

@@ -17,13 +17,14 @@ from control.vision_wifi_test import WifiLink, OUTPUT
 from control.windows_display import enable_system_dpi_awareness
 from strategy.planner import Block, Config
 from control.single_push_control import SinglePushControl
-from control.multi_push_control import LIVE_EDGE_MARGIN_MM, STEP_LINK_MAX_AGE_S, MultiPushControl, MovingBlocks
+from control.multi_push_control import (CROSS_LINE_DRIVE_LEASE_MS, LIVE_EDGE_MARGIN_MM, STEP_LINK_MAX_AGE_S,
+                                      MultiPushControl, MovingBlocks)
 from control.straight_push_control import StraightPush, FrameBlocks
 from vision.photo_vision import (select_corners, rectify, detect_midline, segment,
                                  classify_regions, annotated, sample_colour, write_png, ClickedBlock,
                                  FieldGuide, draw_field_guide, draw_field_guide_hint)
 from vision.latest_camera import LatestCamera
-from vision.robot_vision import detect_robot, draw_robot, exclude_robot_regions, retain_contact_target
+from vision.robot_vision import detect_robot, draw_robot, exclude_robot_regions, load_config, retain_contact_target
 
 DRIVE_LEASE_MS = 350
 DRIVE_RENEW_S = .12
@@ -115,7 +116,7 @@ class TurnFeedback:
         self.stalled_count=0
         self.last_direction=None
 
-    def use_normal_step(self, direction, plan, *, profiles):
+    def use_normal_step(self, direction, plan, *, profiles, fast_approach=False):
         """Use available breakaway torque, bounded by the checked turn sweep."""
         if direction!=self.last_direction:
             self.stalled_count=0
@@ -125,7 +126,7 @@ class TurnFeedback:
         # Old 0.025 steps often cannot start a loaded skid-steer chassis.
         # Near the goal try gentle correction first; boost after two measured
         # failures, including errors below the old 15-degree boost cutoff.
-        return (not profiles and error>=25) or self.stalled_count>=2
+        return ((fast_approach or not profiles) and error>=25) or self.stalled_count>=2
 
     def sent(self, direction, heading, observe_after):
         if direction!=self.last_direction:
@@ -157,7 +158,7 @@ class TurnFeedback:
         return True
 
 
-def calibration(index, field_guide=False):
+def calibration(index, field_guide=False, *, camera_url=None):
     capture=None
     name='Camera | N/P switch | Enter calibrate | Esc quit'
     calibration_error=None
@@ -165,7 +166,25 @@ def calibration(index, field_guide=False):
     try:
         while True:
             if capture is None:
-                capture=LatestCamera(index)
+                if camera_url:
+                    try:
+                        capture=LatestCamera(index,mjpeg_url=camera_url)
+                        for _ in range(3):
+                            ok,_=capture.read()
+                            if ok:
+                                break
+                        if not ok:
+                            raise OSError('没有收到 USB 直读画面。')
+                    except OSError:
+                        if capture is not None:
+                            capture.release()
+                        print('USB 直读暂不可用，正在打开编号摄像头。')
+                        capture=None
+                        camera_url=None
+                    else:
+                        print('正在使用 DroidCam USB 直读画面。')
+                if capture is None:
+                    capture=LatestCamera(index)
             ok,frame=capture.read()
             fixed=None
             if ok and frame is not None:
@@ -182,7 +201,8 @@ def calibration(index, field_guide=False):
                 draw_field_guide_hint(preview)
             else:
                 hint='N/P: switch | Enter: select corners | Esc: exit'
-            cv2.putText(preview,f'Camera {index} | {hint}',(10,25),
+            source='USB video' if camera_url else f'Camera {index}'
+            cv2.putText(preview,f'{source} | {hint}',(10,25),
                         cv2.FONT_HERSHEY_SIMPLEX,.55,(0,230,255),1,cv2.LINE_AA)
             if calibration_error:
                 cv2.rectangle(preview,(0,35),(preview.shape[1],105),(25,25,25),-1)
@@ -197,7 +217,9 @@ def calibration(index, field_guide=False):
             if key==27 or cv2.getWindowProperty(name,cv2.WND_PROP_VISIBLE)<1:
                 return None
             if key in (ord('n'),ord('p')):
-                index=max(0,index+(1 if key==ord('n') else -1))
+                if not camera_url:
+                    index=max(0,index+(1 if key==ord('n') else -1))
+                camera_url=None
                 capture.release();capture=None
                 calibration_error=None
             if (key in (10,13) or (guide and key in (ord('r'),ord('R')))) and ok and frame is not None:
@@ -284,6 +306,7 @@ def main():
     if args.camera<0:
         parser.error('摄像头编号须非负')
     config=Config.load(Path(__file__).resolve().parent.parent/'strategy'/'config.json')
+    marker_config=load_config()
     if args.straight_push:
         controller=StraightPush(config)
         tracker_type=FrameBlocks
@@ -315,8 +338,12 @@ def main():
     drive_replan_at=-math.inf
     drive_segment=None
     drive_observation=None
+    drive_speed_anchor=None
     drive_sent_frame=-math.inf
     drive_renew_at=-math.inf
+    rolling_fallback=False
+    settle_deadline=None
+    settle_pose=None
     last_command='stop'
     turn_feedback=TurnFeedback(args.invert_turns)
     start_requested=False
@@ -333,23 +360,28 @@ def main():
                 'dry_run':args.dry_run,**data},ensure_ascii=False)+'\n')
 
     def drive_enabled():
-        return (args.multi_push and not (args.one_delivery or args.midfield) and
+        return (not rolling_fallback and args.multi_push and
+                (args.cross_line or not (args.one_delivery or args.midfield)) and
                 (args.dry_run or getattr(link,'drive_hold_ms',0)==2000))
+
+    drive_lease_ms=CROSS_LINE_DRIVE_LEASE_MS if args.cross_line else DRIVE_LEASE_MS
 
     def send(command, wheels=None, *, renew=False):
         nonlocal last_receipt,last_send,last_command,observe_after,request_ms
         nonlocal drive_until,drive_replan_at,drive_segment,drive_observation,drive_sent_frame,drive_renew_at
+        nonlocal drive_speed_anchor
         plan=controller.last_plan
         wire={'left':'right','right':'left'}.get(command,command) if turn_feedback.inverted else command
         standard_step=(args.multi_push and
                        (controller.last_plan.get('normal_turn_step',False) if command in ('left','right') else
                         controller.last_plan.get('standard_step',False)))
-        if drive_enabled() and wire in ('forward','backward'):
+        if (rolling_fallback or drive_enabled() and not args.cross_line) and wire in ('forward','backward'):
             standard_step=False
         profiles=(getattr(link,'medium_turn_ms',0)==60 and getattr(link,'fine_turn_ms',0)==35)
         if args.multi_push and not wheels and wire in ('left','right'):
             standard_step=standard_step or turn_feedback.use_normal_step(
-                command,controller.last_plan,profiles=profiles)
+                command,plan,profiles=profiles,
+                fast_approach=args.cross_line and not rolling_fallback and plan['state']=='APPROACH')
             controller.last_plan['normal_turn_step']=bool(standard_step)
             controller.last_plan['turn_stalled_observations']=turn_feedback.stalled_count
         startup_pulse=(args.multi_push and not args.midfield and wire=='forward' and
@@ -366,7 +398,7 @@ def main():
                 response=link.stop()
             elif wheels:
                 response=link.drive(*(wheels[::-1] if turn_feedback.inverted else wheels),
-                                    DRIVE_LEASE_MS)
+                                     drive_lease_ms)
             elif startup_pulse:
                 response=link.pulse()
             elif turn_profile:
@@ -379,7 +411,7 @@ def main():
             response={'dry_run':True}
         last_receipt=last_send=time.monotonic()
         request_ms=(last_receipt-request_started)*1000
-        drive_until=request_started+DRIVE_LEASE_MS/1000 if wheels else -math.inf
+        drive_until=request_started+drive_lease_ms/1000 if wheels else -math.inf
         drive_renew_at=request_started+DRIVE_RENEW_S if wheels else -math.inf
         drive_sent_frame=acquired if wheels else -math.inf
         if wheels and not renew:
@@ -388,11 +420,13 @@ def main():
             origin=np.asarray(robot['center_px'],float)*config.field_mm/1199
             origin[1]=config.field_mm-origin[1]
             endpoint=np.asarray(plan['drive_end_mm'])
+            if drive_segment is None:
+                drive_observation=drive_speed_anchor=(acquired,origin)
             drive_segment=(origin,endpoint,np.float32(plan['drive_sweep']),plan['drive_ignored_id'])
-            drive_observation=(acquired,origin)
         elif not wheels:
             drive_segment=None
             drive_observation=None
+            drive_speed_anchor=None
         if startup_pulse and not wheels:
             controller.startup_pulse_used=True
         if stepped_push:
@@ -406,7 +440,7 @@ def main():
                 turn_feedback.reset()
         last_command=command
         record('command',command=command,wire_command=wire,drive_wheels=wheels,
-               drive_renewal=renew,drive_lease_ms=DRIVE_LEASE_MS if wheels else None,response=response,
+               drive_renewal=renew,drive_lease_ms=drive_lease_ms if wheels else None,response=response,
                request_ms=round(request_ms,1),turn_profile=turn_profile,
                step_ms=round(step_duration*1000) if wire!='stop' and not wheels else None,
                plan=controller.last_plan)
@@ -431,6 +465,7 @@ def main():
                     controller.rearm()
                     controller.completed=completed
                     tracker=tracker_type()
+                    settle_deadline=None
                     pending=None
                     last_command='stop';last_send=-math.inf
                     record('reconnected',completed=completed,requires_space=True)
@@ -449,6 +484,8 @@ def main():
                     print('单块自动推送：四角标定，点击方块取色，按空格启动。自动接近、对准，推到对面半区中部，再退开核验。')
                 elif args.cross_line:
                     print('比赛推块：四角标定，点击同色方块取色，按一次空格。推过蓝黄分界、退开，再找蓝区下一块。X停车。')
+                    print('开阔路段连续行驶，接近方块时短步调整。' if drive_enabled() else
+                          '固件未报告连续驱动支持，本次使用短步控制。')
                 elif args.midfield:
                     print('多块完整推送：四角标定，点击同色方块取色，按一次空格。每块推到黄区中部后退开核验，再自动选下一块。X停车。')
                 elif stepped_push:
@@ -470,7 +507,7 @@ def main():
                     if args.cross_line and controller.active and link_healthy:
                         poll_interval=STEP_LINK_MAX_AGE_S
                     if (stepped_push and link and not controller.finished and
-                            time.monotonic()>=drive_until and
+                            drive_segment is None and
                             time.monotonic()-last_receipt>poll_interval and
                             time.monotonic()>=status_retry_at):
                         try:
@@ -491,7 +528,6 @@ def main():
                                 print('小车状态已恢复，继续检查画面。')
                             link_healthy=True
                             last_receipt=time.monotonic()
-                    acquired=time.monotonic()
                     try:
                         ok,frame=capture.read()
                     except OSError as camera_error:
@@ -502,7 +538,7 @@ def main():
                         send('stop')
                         raise ValueError('摄像头断开或分辨率改变，请重新启动并标定。')
                     processing_started=time.monotonic()
-                    image=np.ascontiguousarray(np.rot90(rectify(frame,corners),turns))
+                    image=rectify(frame,corners,turns=turns)
                     if pending is not None:
                         clicked_hsv=sample_colour(image,*pending)
                         if args.cross_line and (clicked_hsv[1]<50 or clicked_hsv[2]<25):
@@ -520,9 +556,10 @@ def main():
                                     sample=[176,*sample[1:]]
                                 record('colour_sample',point_px=pending,hsv=clicked_hsv,segmentation_hsv=sample)
                             controller.rearm();tracker=tracker_type()
+                            settle_deadline=None
                             print('方块取色 HSV:',sample)
                         pending=None
-                    robot=detect_robot(image,retry_low_contrast=args.multi_push)
+                    robot=detect_robot(image,marker_config,retry_low_contrast=args.multi_push)
                     robot_done=time.monotonic()
                     if (args.multi_push and robot.get('detected') and
                             robot.get('heading_valid') and robot.get('geometry_valid')):
@@ -543,8 +580,7 @@ def main():
                     blocks=()
                     recent_obstacles=()
                     association_hints={}
-                    contact_hint=(getattr(controller,'contact_estimate',lambda pose:None)(robot)
-                                  if args.multi_push else None)
+                    contact_hint=controller.contact_estimate(robot) if args.multi_push else None
                     track_error=None
                     if sample is not None:
                         if args.multi_push:
@@ -588,10 +624,7 @@ def main():
                                     other_points_mm=other_tracks,expected_point_mm=contact_hint)
                                 if contact_hint is not None:
                                     association_hints={target_id:contact_hint}
-                        classify_regions(regions,field)
-                        if args.single_push or stepped_push:
-                            for region in regions:
-                                region.pop('direction_arrow_px',None)
+                        classify_regions(regions,field,arrows=not (args.single_push or stepped_push))
                         try:
                             if args.single_push:
                                 if any(max(r['bbox_px'][2:])>40 for r in regions):
@@ -637,14 +670,32 @@ def main():
                         previous_frame,previous_center=drive_observation
                         if acquired>previous_frame:
                             elapsed=acquired-previous_frame
-                            excessive_motion=math.dist(center,previous_center)>12+160*elapsed
+                            moved=math.dist(center,previous_center)
+                            if args.cross_line:
+                                # Frame timing and tyre breakaway can concentrate
+                                # ordinary movement into one observation.
+                                excessive_motion=moved>45+160*elapsed
+                                started_at,start_center=drive_speed_anchor
+                                span=acquired-started_at
+                                if span>=.24:
+                                    distance=math.dist(center,start_center)
+                                    excessive_motion=excessive_motion or distance>12+160*span
+                                    drive_speed_anchor=(acquired,center)
+                            else:
+                                excessive_motion=moved>12+160*elapsed
                             drive_observation=(acquired,center)
                         margin=15+math.sqrt(2)*config.block_half_mm
                         body=np.asarray(robot['body_polygon_px'],float)*config.field_mm/1199
                         segment_blocked=(not np.isfinite(body).all() or np.any(body<10) or
-                            np.any(body>config.field_mm-10) or any(
-                            b.id!=ignored and cv2.pointPolygonTest(sweep,(float(b.x),float(b.y)),True)>=-margin
-                            for b in blocks))
+                                         np.any(body>config.field_mm-10))
+                        if not segment_blocked:
+                            body[:,1]=config.field_mm-body[:,1]
+                            hull=np.float32(body)
+                            segment_blocked=any(
+                                b.id!=ignored and
+                                (cv2.pointPolygonTest(sweep,(float(b.x),float(b.y)),True)>=-margin or
+                                 cv2.pointPolygonTest(hull,(float(b.x),float(b.y)),True)>=-margin)
+                                for b in (*blocks,*recent_obstacles))
                     holding_drive=(driving and drive_guard and not segment_blocked and
                                    not excessive_motion and not segment_done and now<drive_replan_at)
                     waiting_for_step_frame=(stepped_push and controller.active and link_healthy and
@@ -658,6 +709,27 @@ def main():
                         plan=controller.stop('MATCH TIME LIMIT / STOP')
                         if last_command!='stop':
                             send('stop')
+                    elif settle_deadline is not None:
+                        plan=controller._waiting('ROLLING OVERSPEED / WAIT FOR CAR TO SETTLE')
+                        if now>=settle_deadline:
+                            settle_deadline=None
+                            plan=controller.stop('CAR DID NOT SETTLE AFTER STOP / LOCKED STOP')
+                        elif not (link_healthy and drive_guard and acquired>=observe_after):
+                            settle_pose=None
+                        else:
+                            observed_center=np.asarray(robot['center_px'],float)*config.field_mm/1199
+                            heading=robot['heading_rad']
+                            if settle_pose is not None:
+                                t0, p0, yaw0=settle_pose
+                                turn=abs((heading-yaw0+math.pi)%math.tau-math.pi)
+                                if math.dist(observed_center,p0)>5 or turn>math.radians(5):
+                                    settle_pose=None
+                                elif acquired-t0>=.2:
+                                    settle_deadline=None
+                                    plan=controller._reselect('CAR SETTLED / REPLAN WITH SHORT STEPS')
+                                    print('已确认停车稳定。从当前车位重新规划，改用短步。')
+                            if settle_pose is None:
+                                settle_pose=(acquired,observed_center,heading)
                     elif stepped_push and not link_healthy:
                         reason='WAITING FOR CAR STATUS / AUTO RECHECK'
                         if args.midfield and controller.active:
@@ -672,7 +744,18 @@ def main():
                                 'CAR MOVED TOO FAST FOR ROLLING CONTROL' if excessive_motion else
                                 'DRIVE LEASE EXPIRED' if not driving else
                                 track_error or 'ROBOT MARKER / BODY OR FIELD LOST DURING DRIVE')
-                        plan=controller.stop(reason+' / LOCKED STOP')
+                        if args.cross_line and driving and drive_guard and excessive_motion and not segment_blocked:
+                            rolling_fallback=True
+                            settle_deadline=now+1.5
+                            settle_pose=None
+                            plan=controller._waiting('ROLLING OVERSPEED / STOP AND RECHECK')
+                            record('rolling_fallback',frame_step_mm=round(moved,1),
+                                   frame_interval_ms=round(elapsed*1000,1),
+                                   window_step_mm=round(distance,1) if span>=.24 else None,
+                                   window_interval_ms=round(span*1000,1) if span>=.24 else None)
+                            print('连续行驶超出视觉速度范围。停车复核，确认停稳后改用短步。')
+                        else:
+                            plan=controller.stop(reason+' / LOCKED STOP')
                     elif holding_drive or waiting_for_step_frame:
                         plan={**controller.last_plan,'command':last_command if holding_drive else 'stop',
                               'reason':('EXECUTING DRIVE SEGMENT' if holding_drive else
@@ -747,7 +830,7 @@ def main():
                                planning_ms=round(planning_ms,1),
                                request_ms=round(request_ms,1))
                         timing_logged_at=now
-                    result=annotated(image,regions,field,calibrated=True)
+                    result=annotated(image,regions,field,summary=False)
                     for obstacle in obstacle_regions:
                         x,y,w,h=obstacle['bbox_px']
                         cv2.rectangle(result,(x,y),(x+w,y+h),(0,165,255),2)
@@ -808,9 +891,12 @@ def main():
                         break
                     if key in (ord('x'),ord('X')):
                         start_requested=False
+                        settle_deadline=None
                         controller.stop('MANUAL STOP');send('stop')
                     if key in (ord('r'),ord('R')):
                         start_requested=False
+                        settle_deadline=None
+                        rolling_fallback=False
                         send('stop');controller.rearm();tracker=tracker_type()
                     if key==32:
                         if ((args.midfield and controller.finished) or

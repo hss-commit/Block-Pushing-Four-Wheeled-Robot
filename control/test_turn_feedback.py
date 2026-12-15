@@ -30,6 +30,11 @@ def check():
     plan=dict(heading_error_deg=80,normal_turn_clear=True)
     assert feedback.use_normal_step('right',plan,profiles=False)
     assert not feedback.use_normal_step('right',plan,profiles=True)
+    assert feedback.use_normal_step('right',plan,profiles=True,fast_approach=True)
+    assert not feedback.use_normal_step('right',{**plan,'heading_error_deg':24},
+                                        profiles=True,fast_approach=True)
+    assert not feedback.use_normal_step('right',{**plan,'normal_turn_clear':False},
+                                        profiles=True,fast_approach=True)
     # Correct signs across +/- pi, and swap mapping only after two clear
     # opposite responses; stalling is never mistaken for reversed wiring.
     for i in range(2):

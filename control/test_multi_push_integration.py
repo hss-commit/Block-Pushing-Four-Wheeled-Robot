@@ -18,13 +18,13 @@ sys.path.insert(0,str(Path(__file__).resolve().parent.parent))
 from control import vision_approach_test as app
 from control import launcher
 from control.multi_push_control import MultiPushControl
-from vision.robot_vision import detect_robot
 
 
 def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False, turn_breakaway=False,
           occlude_contact=False, marker_dropout=False, continuous=False, rolling_marker_loss=False,
           live_edge_stop=False, rolling_lease_loss=False, midfield=False, reverse_breakaway=False,
-          match_timeout=False, stale_push=False, short_delivery=False, cross_line=False):
+          match_timeout=False, stale_push=False, short_delivery=False, cross_line=False,
+          start_in_yellow=False, rolling_burst_mm=0, unsettled_after_stop=False):
     control=MultiPushControl(field_guided=local,midfield=midfield,cross_line=cross_line)
     midfield=control.midfield
     ages=[]
@@ -32,8 +32,8 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
     def checked_update(robot,blocks,field,captured,now,link_at,**kwargs):
         ages.append(now-captured)
         assert captured>=world['observe_after'], (captured,world['observe_after'])
-        if midfield:
-            assert not kwargs.get('continuous_drive'), 'Menu 8 must not request rolling motion'
+        if midfield and not cross_line:
+            assert not kwargs.get('continuous_drive')
         return original_update(robot,blocks,field,captured,now,link_at,**kwargs)
     world=dict(now=0.,x=600.,y=950.,heading=-math.pi/2,frames=0,
                blocks={'a':[400.,700.],'b':[800.,700.]},pending=[],requests=[],observe_after=-math.inf)
@@ -71,6 +71,8 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
         if short_delivery:
             world.update(x=600.,y=760.,heading=-math.pi/2)
             world['blocks']={'a':[600.,690.],'b':[870.,725.]}
+    if start_in_yellow:
+        world.update(x=410.,y=300.,heading=math.radians(155))
     config=dict(marker_id=0,marker_size_mm=50,body_length_mm=100,body_width_mm=200,
                 center_offset_right_mm=0,center_offset_forward_mm=0)
     class Handler(BaseHTTPRequestHandler):
@@ -107,6 +109,12 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
             if rolling_lease_loss and drive_wheels:
                 world['now']+=.36
             self.captured_at=world['now']
+            if world.get('coast_frames',0):
+                drift=-7 if unsettled_after_stop and world['coast_frames']%2 else 7
+                world['x']+=drift*math.cos(world['heading'])
+                world['y']+=drift*math.sin(world['heading'])
+                world['coast_frames']-=1
+                world['last_coast_at']=self.captured_at
             if (stale_push and control.state=='PUSH' and math.isfinite(control.best_cost) and
                     world['stale_push_frames']<16):
                 world['stale_push_frames']+=1
@@ -124,6 +132,9 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                     step=10 if command=='forward' else -10
                     if command=='forward' and drive_wheels and self.captured_at<drive_expiry:
                         step=.04*sum(drive_wheels)
+                        if rolling_burst_mm and renewals and 'drive_burst_at' not in world:
+                            step=rolling_burst_mm
+                            world['drive_burst_at']=len(world['requests'])
                         if continuous and len(drive_plans)==1 and not rolling_marker_loss:
                             # A faster first segment reaches the visual endpoint before its timer.
                             step*=1.55
@@ -197,6 +208,10 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
             if self.path=='/step':
                 assert world['now']>=drive_expiry
                 gentle=data.get('gentle')==['1']
+                if 'last_coast_at' in world:
+                    assert world['now']-world['last_coast_at']>=.2
+                    if data['direction'][0] in ('forward','backward'):
+                        assert gentle,data
                 if continuous and not (live_edge_stop or midfield) and data['direction'][0] in ('forward','backward'):
                     assert gentle
                 assert gentle or (local and (data['direction'][0] in ('forward','backward') or
@@ -217,7 +232,9 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                 duration={'medium':.06,'fine':.035}.get(data.get('turn_profile',[''])[0],.08 if gentle else .12)
                 world['observe_after']=world['now']+duration+.02
             if self.path=='/drive':
-                assert continuous and local
+                assert (continuous or cross_line) and local
+                if cross_line:
+                    assert control.state=='APPROACH'
                 new_plan=control.last_plan is not last_drive_plan
                 if drive_wheels and world['now']<drive_expiry and new_plan:
                     handoffs.append((drive_plans[-1],world['now']))
@@ -228,13 +245,17 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                 drive_wheels=tuple(int(data[side][0]) for side in ('left','right'))
                 assert sum(drive_wheels)==100 and all(40<=wheel<=60 for wheel in drive_wheels),drive_wheels
                 hold_ms=int(data['hold_ms'][0])
-                assert hold_ms==350
+                assert hold_ms==(1000 if cross_line else 350)
                 drive_expiry=world['now']+hold_ms/1000
                 if new_plan:
                     drive_plans.append((world['now'],drive_wheels,control.last_plan['drive_replan_s']))
                     last_drive_plan=control.last_plan
                 world['observe_after']=world['now']
+                if start_in_yellow and drive_segments==1:
+                    world['now']+=.45
             if self.path=='/stop':
+                if control.last_plan['reason']=='ROLLING OVERSPEED / STOP AND RECHECK':
+                    world['coast_frames']=40 if unsettled_after_stop else 2
                 if rolling_marker_missing and drive_wheels and rolling_stop_at is None:
                     rolling_stop_at=world['now']
                     assert rolling_stop_at<drive_expiry
@@ -288,9 +309,9 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
                 (app,'OUTPUT',Path(folder)),(app,'MultiPushControl',lambda *args,**kwargs:control),
                 (app.MovingBlocks,'update',checked_track),
                 (control,'update',checked_update),
-                (app,'detect_robot',lambda image,**kwargs:detect_robot(image,config,**kwargs)),
+                (app,'load_config',lambda:config),
                 (app,'calibration',lambda index:(Camera(),[],0,(1200,1200))),
-                (app,'rectify',lambda frame,corners:frame),
+                (app,'rectify',lambda frame,corners,**kwargs:frame),
                 (app.time,'monotonic',lambda:world['now']),
                 (app,'show_stopped_error',lambda name,error,**kwargs:(_ for _ in ()).throw(AssertionError(str(error)))),
                 (cv2,'namedWindow',lambda *args:None),(cv2,'destroyAllWindows',lambda:None),
@@ -311,19 +332,47 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
             assert len(steps)==1 and commands[steps[0]+1]['plan']['reason']=='MATCH TIME LIMIT / STOP'
             print('PASS: match deadline immediately stops and retains the parking reason despite ambiguous frames')
             return
+        if unsettled_after_stop:
+            assert control.finished and control.last_plan['reason']=='CAR DID NOT SETTLE AFTER STOP / LOCKED STOP'
+            later=[path for path,_ in world['requests'][world['drive_burst_at']:]]
+            assert later[0]=='/stop' and '/step' not in later and '/drive' not in later,later
+            print('PASS: persistent motion after braking prevents restarting')
+            return
         if cross_line and not live_edge_stop:
             sample=next(e for e in events if e['event']=='colour_sample')
             assert 13<=sample['hsv'][0]<=18 and sample['segmentation_hsv'][0]==176,sample
             assert control.active and control.last_plan['reason']=='WAITING FOR BLUE BLOCKS',control.last_plan
-            assert control.completed==2 and all(500<b[1]<585 for b in world['blocks'].values()),world['blocks']
+            # The rendered boundary is at y=600. Allow one pixel for the observed fit.
+            assert control.completed==2 and all(500<b[1]<601-math.sqrt(2)*10
+                                                for b in world['blocks'].values()),(control.completed,world['blocks'])
             assert sum(e['event']=='start_accepted' for e in events)==1
-            return_at=next(i for i,e in enumerate(events) if e.get('plan',{}).get('reason')=='RETURN ROUTE TO NEXT BLOCK')
-            assert any(e['event']=='command' and e['command'] in ('left','right') and
-                       e['plan']['state']=='APPROACH' and e['plan']['completed']==1 for e in events[return_at+1:])
+            if rolling_burst_mm:
+                burst=world['drive_burst_at']
+                if rolling_burst_mm>=70:
+                    assert world['requests'][burst][0]=='/stop',world['requests'][burst:burst+3]
+                    brake=next(e['plan'] for e in events if e['event']=='command' and
+                               e['plan']['reason']=='ROLLING OVERSPEED / STOP AND RECHECK')
+                    settled=next(e['plan'] for e in events if e['event']=='plan' and
+                                 e['plan']['reason']=='CAR SETTLED / REPLAN WITH SHORT STEPS')
+                    assert settled['target_ids']==brake['target_ids'] and settled['target_ids'],settled
+                    later=[path for path,_ in world['requests'][burst+1:]]
+                    assert '/step' in later and '/drive' not in later,later
+                else:
+                    assert world['requests'][burst][0]=='/drive',world['requests'][burst:burst+3]
+            if rolling_burst_mm<70:
+                return_at=next(i for i,e in enumerate(events) if e.get('plan',{}).get('reason')=='RETURN ROUTE TO NEXT BLOCK')
+                assert any(e['event']=='command' and e['command'] in ('left','right') and
+                           e['plan']['state']=='APPROACH' and e['plan']['completed']==1 for e in events[return_at+1:])
             assert sum(e.get('plan',{}).get('reason') in ('CROSS-LINE PUSH COMPLETE / REVERSE NEXT',
                                                        'BLOCK SEEN ACROSS LINE / REVERSE NEXT')
                        for e in events if e['event']=='plan')==2
-            assert not any(path in ('/drive','/pulse') for path,_ in world['requests'])
+            assert not any(path=='/pulse' for path,_ in world['requests'])
+            if start_in_yellow and rolling_burst_mm<70:
+                assert drive_segments and renewals and handoffs, (drive_segments,renewals,handoffs)
+                first_motion=next(e for e in events if e['event']=='command' and e['command']!='stop')
+                assert first_motion['command'] in ('left','right') and first_motion['step_ms']==120,first_motion
+                assert any(e['event']=='command' and e['command']=='forward' and e['step_ms']==120
+                           for e in events), 'Missing guarded standard-speed forward step'
             assert world['requests'][world['cadence_step']][0]=='/step',world['requests']
             assert not any(e['event']=='command' and e['command']=='stop' and
                            'REVERSE NEXT' in e['plan']['reason'] for e in events)
@@ -443,6 +492,12 @@ def check(preview_delay=0, *, in_process=False, local=False, turn_profiles=False
 
 if __name__=='__main__' and '--cross-line' in sys.argv:
     check(in_process=True,local=True,occlude_contact=True,cross_line=True)
+    check(in_process=True,local=True,occlude_contact=True,cross_line=True,
+          start_in_yellow=True,turn_profiles=True,rolling_burst_mm=33)
+    check(in_process=True,local=True,cross_line=True,start_in_yellow=True,
+          turn_profiles=True,rolling_burst_mm=72)
+    check(in_process=True,local=True,cross_line=True,start_in_yellow=True,
+          turn_profiles=True,rolling_burst_mm=72,unsettled_after_stop=True)
 elif __name__=='__main__' and '--midfield' in sys.argv:
     check(in_process=True,local=True,midfield=True,match_timeout=True)
     check(in_process=True,local=True,occlude_contact=True,midfield=True,stale_push=True)
@@ -450,6 +505,10 @@ elif __name__=='__main__' and '--midfield' in sys.argv:
     check(in_process=True,local=True,occlude_contact=True,midfield=True,reverse_breakaway=True)
 elif __name__=='__main__':
     check(in_process=True,local=True,occlude_contact=True,cross_line=True)
+    check(in_process=True,local=True,occlude_contact=True,cross_line=True,
+          start_in_yellow=True,turn_profiles=True,rolling_burst_mm=33)
+    check(in_process=True,local=True,cross_line=True,start_in_yellow=True,
+          turn_profiles=True,rolling_burst_mm=72)
     check(in_process=True,local=True,midfield=True,match_timeout=True)
     check(in_process=True,local=True,occlude_contact=True,midfield=True,stale_push=True)
     check(in_process=True,local=True,occlude_contact=True,midfield=True,short_delivery=True)

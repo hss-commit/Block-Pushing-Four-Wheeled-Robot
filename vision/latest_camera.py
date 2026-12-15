@@ -1,14 +1,54 @@
 """Keep one newest webcam frame while the UI is busy processing."""
 import threading
 import time
+from urllib.request import ProxyHandler, build_opener
 
 import cv2
+import numpy as np
+
+
+class MjpegDevice:
+    """Read the latest complete JPEG from a DroidCam HTTP video stream."""
+
+    def __init__(self, url):
+        self.stream = build_opener(ProxyHandler({})).open(url, timeout=.6)
+        if not self.stream.headers.get('Content-Type', '').lower().startswith('multipart/x-mixed-replace'):
+            self.stream.close()
+            raise OSError('视频入口没有返回 MJPEG 画面。')
+        self.buffer = bytearray()
+
+    def read(self):
+        while not self.stream.closed:
+            data = self.stream.read1(16384)
+            if not data:
+                break
+            self.buffer.extend(data)
+            jpeg = None
+            while (start := self.buffer.find(b'\xff\xd8')) >= 0:
+                end = self.buffer.find(b'\xff\xd9', start + 2)
+                if end < 0:
+                    break
+                jpeg = self.buffer[start:end + 2]
+                del self.buffer[:end + 2]
+            if len(self.buffer) > 4 * 1024 * 1024:
+                raise OSError('MJPEG 视频数据无法解码。')
+            if jpeg:
+                frame = cv2.imdecode(np.frombuffer(jpeg, np.uint8), cv2.IMREAD_COLOR)
+                if frame is not None:
+                    return True, frame
+        return False, None
+
+    def release(self):
+        self.stream.close()
 
 
 class LatestCamera:
-    def __init__(self, index):
-        self._device = cv2.VideoCapture(index)
-        self._device.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    def __init__(self, index, *, mjpeg_url=None):
+        if mjpeg_url is None:
+            self._device = cv2.VideoCapture(index)
+            self._device.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        else:
+            self._device = MjpegDevice(mjpeg_url)
         self._condition = threading.Condition()
         self._closed = threading.Event()
         self._sequence = self._consumed = 0
